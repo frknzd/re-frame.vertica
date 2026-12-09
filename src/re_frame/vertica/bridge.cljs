@@ -3,7 +3,7 @@
             [cljs.reader :as reader]
             [clojure.walk :as walk]
             [re-frame.db :as db]
-            [re-frame.vertica.graph :as graph]
+            [re-frame.vertica.analysis :as analysis]
             [re-frame.vertica.picker :as picker]
             [re-frame.vertica.projection :as projection]
             [re-frame.vertica.react :as react]
@@ -31,7 +31,7 @@
                       :crosshair-picker :hover-preview
                       :reagent-only-picker :reagent-component-highlights
                       :element-navigation :persistent-highlight
-                      :graph-snapshot :node-logging :node-expansion :transit-json
+                      :graph-snapshot :background-analysis :node-logging :node-expansion :transit-json
                       :causal-render-provenance]}))
 
 (defn- selectable-element [element]
@@ -64,10 +64,16 @@
              :selection (some-> element react/element-label)
              :navigation (navigation-state @state/selected-element)})))
 
-(defn snapshot []
-  (let [element (or @state/hover-element @state/selected-element)]
-    (encode (assoc (graph/snapshot element)
-                   :navigation (navigation-state @state/selected-element)))))
+(defn snapshot
+  ([] (snapshot false))
+  ([restart?]
+   (let [element (or @state/hover-element @state/selected-element)]
+     (encode (assoc (analysis/snapshot element restart?)
+                    :navigation (navigation-state @state/selected-element))))))
+
+(defn stop-analysis []
+  (analysis/cancel!)
+  (encode {:protocol shared/protocol-version :ok true}))
 
 (defn navigate-element [direction]
   (if-let [element (relative-element @state/selected-element direction)]
@@ -77,7 +83,7 @@
       (state/begin-selection!)
       (picker/highlight! element)
       (state/bump!)
-      (encode (assoc (graph/snapshot element) :navigation (navigation-state element))))
+      (encode (assoc (analysis/snapshot element) :navigation (navigation-state element))))
     (encode {:protocol shared/protocol-version :ok false
              :error "There is no element in that direction."
              :navigation (navigation-state @state/selected-element)})))
@@ -131,7 +137,8 @@
         (case (:action request)
           "capabilities" (capabilities)
           "status" (status)
-          "snapshot" (snapshot)
+          "snapshot" (snapshot (boolean (:restart request)))
+          "stop-analysis" (stop-analysis)
           "navigate-element" (navigate-element (:direction request))
           "start-picker" (start-picker)
           "stop-picker" (stop-picker)

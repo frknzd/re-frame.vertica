@@ -101,3 +101,20 @@
                  large-db [:large] nil)]
     (is (:complete? result))
     (is (= 1600 (count (:paths result))))))
+
+(deftest map-entry-functions-work-on-tracked-maps
+  (let [result (tracker/replay (fn [db _]
+                                 [(sort (keys (:user db)))
+                                  (count (vals (get-in db [:user :address])))
+                                  (map key (:user db))
+                                  (mapv (comp :id val) {:a {:id 1}})])
+                               db [:test] nil)]
+    (is (:complete? result))
+    (is (some #{[:user :address :city]} (:paths result)))))
+
+(deftest vals-of-entities-track-each-read-field
+  (let [result (tracker/replay (fn [db _] (mapv :id (sort-by :id (vals (:by-id db)))))
+                               {:by-id {:a {:id 2 :name "x"} :b {:id 1 :name "y"}}}
+                               [:test] nil)]
+    (is (:complete? result))
+    (is (= #{[:by-id :a :id] [:by-id :b :id]} (set (:paths result))))))

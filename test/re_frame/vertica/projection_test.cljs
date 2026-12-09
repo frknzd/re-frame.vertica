@@ -127,3 +127,13 @@
         long-node (child tree ":long")]
     (is (:preview-truncated? long-node))
     (is (= 240 (count (:text long-node))))))
+
+(deftest many-partially-involved-entries-are-paged
+  (let [paths (mapv #(vector :items % :id) (range 0 60 2))
+        items (child (projection/app-db-tree {:items (vec (map (fn [i] {:id i}) (range 60)))} paths)
+                     ":items")
+        entries (:children items)]
+    (is (false? (:all-children? items)))
+    (is (= 11 (count entries)))
+    (is (= :ellipsis (get-in (peek entries) [:node :kind])))
+    (is (= "… 20 more" (get-in (peek entries) [:node :text])))))

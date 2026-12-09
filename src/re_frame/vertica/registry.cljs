@@ -13,6 +13,51 @@
       (inputs-fn query-v nil))
     (catch :default _ ::unknown)))
 
+(defn- cache-key->query-v
+  "re-frame >= 1.4.7 keys the subscription cache by
+  [{:re-frame/query-v query-v ...} dyn-v]; older versions by [query-v dyn-v]."
+  [k]
+  (when (vector? k)
+    (let [head (first k)]
+      (cond
+        (and (map? head) (contains? head :re-frame/query-v)) (:re-frame/query-v head)
+        (vector? head) head
+        :else nil))))
+
+(defonce ^:private reverse-cache (atom [nil nil]))
+
+(defn- reaction->query-v-index []
+  (let [cache @subs/query->reaction
+        [indexed index] @reverse-cache]
+    (if (identical? cache indexed)
+      index
+      (let [index (reduce-kv (fn [m k reaction]
+                               (if-let [query-v (cache-key->query-v k)]
+                                 (do (.set m reaction query-v) m)
+                                 m))
+                             (js/Map.) cache)]
+        (reset! reverse-cache [cache index])
+        index))))
+
+(defn reaction-query-v
+  "Return the query vector that produced `reaction`, or nil.
+
+  re-frame's own `query-v-for-reaction` only remembers reactions when
+  goog.DEBUG or tracing is enabled, so it is always empty in release
+  (advanced) builds. Fall back to a reverse lookup of re-frame's subscription
+  cache, which is maintained regardless of build mode."
+  [reaction]
+  (when reaction
+    (or (try (subs/query-v-for-reaction reaction) (catch :default _ nil))
+        (.get (reaction->query-v-index) reaction))))
+
+(defn advanced-build?
+  "True when this code was compiled with Closure advanced optimizations and
+  function names were minified (pseudo-names keep them readable)."
+  []
+  (let [n (.-name reaction-query-v)]
+    (not (and (string? n) (re-find #"reaction_query_v" n)))))
+
 (defn input-signals [{:keys [inputs-fn]} query-v dyn-v]
   (invoke-inputs inputs-fn query-v dyn-v))
 
@@ -68,8 +113,10 @@
       (if (fn? original)
         (do
           (reset! original-reg-sub original)
-          ;; Direct var assignment follows Closure renaming and therefore also
-          ;; works when the host application uses advanced optimization.
+          ;; Direct var assignment follows Closure renaming: under advanced
+          ;; optimization re-frame.core/reg-sub is inlined to
+          ;; (apply re-frame.subs/reg-sub ...), which reads the reassigned var.
+          ;; This requires the preload to load before application namespaces.
           (set! subs/reg-sub reg-sub)
           (add-watch registrar/kind->id->handler ::reconcile reconcile-registrations)
           (reset! installed? true))

@@ -107,6 +107,28 @@
   {:key (pr-str key)
    :node (child-node child (conj path key) paths touched?)})
 
+(defn- child-paths-fn
+  "Return key -> relevant paths of that child. Grouping once per node keeps
+  projection linear in the number of paths instead of filtering every path for
+  every child."
+  [relevant path]
+  (let [depth (count path)
+        groups (group-by #(nth % depth) (filter #(> (count %) depth) relevant))
+        wildcards (get groups shared/wildcard [])]
+    (fn [key] (into (get groups key []) wildcards))))
+
+(defn- requested-items
+  "Entries to show: every entry (paged) when all are involved or the user asked
+  for context, otherwise only the involved entries, paged when numerous."
+  [value path segments all-keys]
+  (let [all? (all-children-involved? value segments)
+        all-paged? (or all? (and (empty? segments) (expanded? path)))
+        involved (remove #{shared/wildcard} segments)]
+    (cond
+      all-paged? (paged-items all-keys (count value) path)
+      (> (count involved) page-size) (paged-items involved (count involved) path)
+      :else {:visible (vec involved) :omitted 0})))
+
 (defn- append-ellipsis [entries path omitted]
   (cond-> entries
     (pos? omitted) (conj {:key nil :node (ellipsis-node path omitted (count entries))})))
@@ -114,14 +136,10 @@
 (defn- map-children [value path relevant]
   (let [segments (next-segments relevant path)
         wildcard? (boolean (some #{shared/wildcard} segments))
-        all? (all-children-involved? value segments)
-        paged? (or all? (and (empty? segments) (expanded? path)))
-        requested (if paged? (keys value) (remove #{shared/wildcard} segments))
-        {:keys [visible omitted]} (if paged?
-                                    (paged-items requested (count value) path)
-                                    {:visible (vec requested) :omitted 0})
+        child-paths (child-paths-fn relevant path)
+        {:keys [visible omitted]} (requested-items value path segments (keys value))
         touched (set (remove #{shared/wildcard} segments))
-        entries (mapv #(child-entry % (get value %) path relevant
+        entries (mapv #(child-entry % (get value %) path (child-paths %)
                                     (or wildcard? (contains? touched %)))
                       visible)]
     (append-ellipsis entries path omitted)))
@@ -129,28 +147,20 @@
 (defn- vector-children [value path relevant]
   (let [segments (next-segments relevant path)
         wildcard? (boolean (some #{shared/wildcard} segments))
-        all? (all-children-involved? value segments)
-        paged? (or all? (and (empty? segments) (expanded? path)))
-        requested (if paged? (range (count value)) (remove #{shared/wildcard} segments))
-        {:keys [visible omitted]} (if paged?
-                                    (paged-items requested (count value) path)
-                                    {:visible (vec requested) :omitted 0})
+        child-paths (child-paths-fn relevant path)
+        {:keys [visible omitted]} (requested-items value path segments (range (count value)))
         touched (set (remove #{shared/wildcard} segments))
         entries (mapv #(child-entry % (when (and (integer? %) (<= 0 %) (< % (count value)))
                                          (nth value %))
-                                      path relevant (or wildcard? (contains? touched %)))
+                                      path (child-paths %) (or wildcard? (contains? touched %)))
                       visible)]
     (append-ellipsis entries path omitted)))
 
 (defn- set-children [value path relevant]
   (let [segments (next-segments relevant path)
         wildcard? (boolean (some #{shared/wildcard} segments))
-        all? (all-children-involved? value segments)
-        paged? (or all? (and (empty? segments) (expanded? path)))
-        requested (if paged? value (remove #{shared/wildcard} segments))
-        {:keys [visible omitted]} (if paged?
-                                    (paged-items requested (count value) path)
-                                    {:visible (vec requested) :omitted 0})
+        child-paths (child-paths-fn relevant path)
+        {:keys [visible omitted]} (requested-items value path segments value)
         touched (set (remove #{shared/wildcard} segments))
         entries
         (mapv (fn [item]
@@ -158,7 +168,7 @@
                       child (when present? item)
                       child-path (conj path item)]
                   {:key (when-not present? (pr-str item))
-                   :node (child-node child child-path relevant
+                   :node (child-node child child-path (child-paths item)
                                      (or wildcard? (contains? touched item)))}))
               visible)]
     (append-ellipsis entries path omitted)))

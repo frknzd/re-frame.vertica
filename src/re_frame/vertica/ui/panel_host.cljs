@@ -1,7 +1,6 @@
 (ns re-frame.vertica.ui.panel-host
   (:require [goog.object :as gobj]
             [re-frame.vertica.shared :as shared]
-            [re-frame.vertica.state :as vertica-state]
             [re-frame.vertica.ui.panel :as panel]))
 
 (def panel-host-id "__re-frame-vertica-panel")
@@ -192,10 +191,30 @@
          (or (= "KeyV" (.-code event))
              (= "v" (.toLowerCase (str (.-key event))))))))
 
+(def api-global "__RE_FRAME_VERTICA_PANEL__")
+
+(defn panel-api
+  "The panel control object installed by `install!`, or nil."
+  []
+  (gobj/get js/globalThis api-global))
+
+(defn call-api!
+  "Invoke the named panel control (e.g. \"show\"). Returns nil when the panel
+  host is not installed (no DOM) or the control does not exist."
+  [method]
+  (when-let [api (panel-api)]
+    (let [f (gobj/get api method)]
+      (when (fn? f) (.call f api)))))
+
+(defn panel-status []
+  (when (panel-api)
+    {:open? (boolean (call-api! "isOpen"))
+     :detached? (boolean (call-api! "isDetached"))}))
+
 (defn install! [css]
-  (let [inspected-window js/window
-        inspected-document js/document]
-    (when (and inspected-window (.-documentElement inspected-document))
+  (let [inspected-window (when (exists? js/window) js/window)
+        inspected-document (when (exists? js/document) js/document)]
+    (when (and inspected-window inspected-document (.-documentElement inspected-document))
       (or (gobj/get js/globalThis "__RE_FRAME_VERTICA_PANEL__")
           (let [state (atom {:open? false :detached? false :picking? false
                              :popup nil :popup-instance nil :popup-poll nil
@@ -343,9 +362,7 @@
                              :detach detach!
                              :attach attach!
                              :isOpen #(boolean (:open? @state))
-                             :isDetached #(boolean (:detached? @state))
-                             :setAnalysisBudget #(reset! vertica-state/analysis-budget-ms
-                                                         (when (number? %) %))}]
+                             :isDetached #(boolean (:detached? @state))}]
                 (.addEventListener inspected-window "keydown" shortcut-handler true)
                 (.addEventListener inspected-window "beforeunload"
                                    #(when-let [popup (:popup @state)]

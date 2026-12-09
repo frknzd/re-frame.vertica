@@ -10,6 +10,7 @@
             [re-frame.vertica.ui.source-args :as source-args]))
 
 (def ^:private poll-interval 150)
+(def ^:private minimum-live-update-ms 300)
 (def ^:private token-threshold 8000)
 (def ^:private component-boxes-setting "re-frame.vertica.component-boxes")
 (def ^:private select-element-message "Use Choose to select a Reagent element.")
@@ -30,7 +31,8 @@
     (case method
       :capabilities (bridge/capabilities)
       :status (bridge/status)
-      :snapshot (bridge/snapshot)
+      :snapshot (bridge/snapshot (boolean (first arguments)))
+      :stop-analysis (bridge/stop-analysis)
       :navigate-element (bridge/navigate-element (name (first arguments)))
       :start-picker (bridge/start-picker)
       :stop-picker (bridge/stop-picker)
@@ -228,10 +230,26 @@
       (swap! state assoc :source-resources-loading loading)
       loading)))
 
+(defonce ^:private leaf-cache (js/WeakMap.))
+
+(defn- cached-leaf-most-components
+  "leaf-most-components is a graph walk; rows share few distinct component
+  sets, so memoize per graph edges and component ids."
+  [components edges]
+  (if-not (and (some? edges) (coll? edges))
+    (layout/leaf-most-components components edges)
+    (let [by-key (or (.get leaf-cache edges)
+                     (let [m (js/Map.)] (.set leaf-cache edges m) m))
+          key (str/join "\u0000" (sort (map :id components)))]
+      (or (.get by-key key)
+          (let [leaves (layout/leaf-most-components components edges)]
+            (.set by-key key leaves)
+            leaves)))))
+
 (defn- component-badges
   ([context components] (component-badges context components false))
   ([{:keys [state]} components compact?]
-   (let [leaves (layout/leaf-most-components components (get-in @state [:graph :edges]))]
+   (let [leaves (cached-leaf-most-components components (get-in @state [:graph :edges]))]
      (when (seq leaves)
        (into
          [:span {:class [:component-badges
@@ -564,18 +582,22 @@
               [:span.db-tree-toggle-spacer]
               (render-db-value context (:close node) path :collection-value)])))))
 
-(defn- app-db-section [context section app-db-tree]
+(defn- app-db-section [context section app-db-tree analysis]
   [:section {:class [:graph-section (:kind section) :db-tree-section]}
    [:header.section-header
     [:h2.section-title
      (:title section)
-     [:span.section-count (count (:nodes section))]]]
+     [:span.section-count (count (:nodes section))]
+     (when (:running? analysis)
+       [:span.section-progress
+        {:title "Candidate app-db paths are verified in the background; confirmed paths appear as they are found."}
+        (str "verifying " (:done analysis) "/" (:total analysis))])]]
    (when (and (seq (:nodes section)) app-db-tree)
      [:div.db-tree [db-node-view context app-db-tree]])])
 
 (defn- section-view [{:keys [state] :as context} section graph]
   (if (= :app-db-path (:kind section))
-    [app-db-section context section (:app-db-tree graph)]
+    [app-db-section context section (:app-db-tree graph) (:analysis graph)]
     (let [collapsed-levels (when (:levels section)
                              (:collapsed-subscription-levels @state))]
       [:section {:class [:graph-section
@@ -685,11 +707,14 @@
               (let [by-id (into {} (map (juxt :id identity)) nodes)]
                 (into {} (filter (fn [[id cached]]
                                    (= (:token cached) (:token (get by-id id))))) expanded))))
-     (let [warnings (:warnings next-graph)]
+     (let [warnings (:warnings next-graph)
+           {:keys [running? done total]} (:analysis next-graph)]
        (swap! state assoc :status-message
-              (if (seq warnings)
-                (str/join " · " (map :message warnings))
-                (str "Connected · " (count nodes) " nodes"))))
+              (cond
+                (seq warnings) (str/join " · " (map :message warnings))
+                running? (str "Verifying app-db paths " done "/" total " · "
+                              (count nodes) " nodes")
+                :else (str "Connected · " (count nodes) " nodes"))))
      (when (and (not preserve-scroll?)
                 canvas-element
                 (not= selected (:last-selection @state)))
@@ -717,14 +742,17 @@
 
 (defn- request-snapshot!
   ([context revision] (request-snapshot! context revision {}))
-  ([{:keys [state inspected-window] :as context} revision options]
+  ([{:keys [state inspected-window] :as context} revision {:keys [quiet? restart?] :as options}]
    (if (:snapshot-running? @state)
      (js/Promise.resolve false)
      (do
-       (swap! state assoc
-              :snapshot-running? true
-              :status-message "Analyzing selected element…"
-              :empty-message "Analyzing selected element…")
+       (if quiet?
+         ;; Live progress of the running analysis: no loading state.
+         (swap! state assoc :snapshot-running? true)
+         (swap! state assoc
+                :snapshot-running? true
+                :status-message "Analyzing selected element…"
+                :empty-message "Analyzing selected element…"))
        (js/Promise.
          (fn [resolve _]
            (after-next-paint!
@@ -735,7 +763,14 @@
                    (swap! state assoc :snapshot-running? false)
                    (resolve false))
                  (try
-                   (render-snapshot! context (call-bridge :snapshot) options)
+                   (let [started (js/performance.now)]
+                     (render-snapshot! context (call-bridge :snapshot restart?) options)
+                     ;; Measure through the Reagent re-render so live updates
+                     ;; are spaced relative to their real cost.
+                     (r/after-render
+                       #(swap! state assoc
+                               :live-update-cost (- (js/performance.now) started)
+                               :last-live-update (js/performance.now))))
                    (swap! state assoc :failed-revision nil)
                    (resolve true)
                    (catch :default error
@@ -806,7 +841,7 @@
     (-> (load-source-resources! context)
         (.then (fn [_]
                  (swap! state assoc :failed-revision nil)
-                 (request-snapshot! context nil {:preserve-scroll? true})))
+                 (request-snapshot! context nil {:preserve-scroll? true :restart? true})))
         (.catch #(show-error! context %))
         (.finally (fn []
                     (swap! state assoc :refresh-running? false))))))
@@ -837,7 +872,20 @@
             (when (and (not (:picker-active status))
                        (not= (:revision status) (:revision @state))
                        (not= (:revision status) (:failed-revision @state)))
-              (request-snapshot! context (:revision status)))))))
+              (let [same-selection? (and (some? (:graph @state))
+                                         (= (:selection-generation status)
+                                            (get-in @state [:graph :selection-generation])))
+                    {:keys [live-update-cost last-live-update]} @state
+                    throttled? (and same-selection?
+                                    last-live-update
+                                    (< (- (js/performance.now) last-live-update)
+                                       (max minimum-live-update-ms
+                                            (* 4 (or live-update-cost 0)))))]
+                ;; A throttled revision stays unseen and is fetched by a later poll.
+                (when-not throttled?
+                  (request-snapshot! context (:revision status)
+                                     {:quiet? same-selection?
+                                      :preserve-scroll? same-selection?}))))))))
     (catch :default error
       (show-error! context error))
     (finally (schedule-poll! context))))
@@ -855,6 +903,7 @@
   (swap! state assoc :poll-timer nil)
   (on-picking-change false)
   (try (call-bridge :stop-picker) (catch :default _))
+  (try (call-bridge :stop-analysis) (catch :default _))
   (try (call-bridge :set-component-highlights false) (catch :default _)))
 
 (defn set-floating! [{:keys [state]} floating?]

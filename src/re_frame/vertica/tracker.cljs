@@ -64,8 +64,9 @@
   (let [on-complete #(complete-iteration! reads path)]
     (cond
       (map? value)
+      ;; Real map entries, so `key`, `val`, `keys`, and `vals` work.
       (seq (unchunked-seq value
-              (fn [[k v]] [k (child reads path k v)]) on-complete))
+              (fn [[k v]] (MapEntry. k (child reads path k v) nil)) on-complete))
 
       (vector? value)
       (seq (unchunked-seq (range (count value))

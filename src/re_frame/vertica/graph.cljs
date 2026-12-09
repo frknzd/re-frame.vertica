@@ -5,6 +5,7 @@
             [re-frame.vertica.causal :as causal]
             [re-frame.vertica.react :as react]
             [re-frame.vertica.registry :as registry]
+            [re-frame.vertica.sandbox :as sandbox]
             [re-frame.vertica.projection :as projection]
             [re-frame.vertica.shared :as shared]
             [re-frame.vertica.state :as state]
@@ -17,12 +18,13 @@
   (update graph :edges conj edge))
 
 (defn- watched [reaction]
-  (when-let [items (and reaction (gobj/get reaction "watching"))]
+  ;; Field access (not a string key) so Closure advanced renaming of
+  ;; reagent.ratom/Reaction's `watching` field is followed.
+  (when-let [items (and reaction (.-watching ^clj reaction))]
     (array-seq items)))
 
 (defn- reaction-query [reaction]
-  (try (subs/query-v-for-reaction reaction)
-       (catch :default _ nil)))
+  (registry/reaction-query-v reaction))
 
 (defn- query-id [query-v] (first query-v))
 
@@ -40,6 +42,31 @@
           (.set preview-cache value (assoc cached limit preview))
           preview)))
     (shared/value-preview value limit)))
+
+(def ^:dynamic *job-cache*
+  "Per-analysis cache (atom) so repeated assembly during a running analysis
+  keeps value tokens stable and does not re-print previews."
+  nil)
+
+(defn- token-for! [id value]
+  (if-let [cache *job-cache*]
+    (or (get-in @cache [:tokens id])
+        (let [token (state/new-token!)]
+          (state/remember-value! token value)
+          (swap! cache assoc-in [:tokens id] token)
+          token))
+    (let [token (state/new-token!)]
+      (state/remember-value! token value)
+      token)))
+
+(defn- cached [key f]
+  (if-let [cache *job-cache*]
+    (if-let [entry (find (:values @cache) key)]
+      (val entry)
+      (let [value (f)]
+        (swap! cache assoc-in [:values key] value)
+        value))
+    (f)))
 
 (defn- path-value [app-db path]
   (let [wildcard-index (first (keep-indexed #(when (= shared/wildcard %2) %1) path))
@@ -148,14 +175,13 @@
     (fn [g path]
       (let [id (shared/stable-id :app-db-path path)
             existing (get-in g [:nodes id])
-            value (path-value app-db path)
-            token (when-not existing (state/new-token!))
-            preview (when-not existing (value-preview value 1200))
+            value (when-not existing (path-value app-db path))
+            token (when-not existing (token-for! id value))
+            preview (when-not existing (cached [:preview id] #(value-preview value 1200)))
             with-node
             (cond
               (nil? existing)
               (do
-                (state/remember-value! token value)
                 (add-node g id
                           {:id id :kind :app-db-path :label (shared/path-label path)
                            :path path
@@ -184,18 +210,17 @@
       graph
       (let [registration (get @state/registrations (query-id query-v))
               value (try @reaction (catch :default error error))
-              token (state/new-token!)
+              token (token-for! id value)
               input-reactions (->> (watched reaction)
                                    (keep #(when-let [q (reaction-query %)] [% q])))
               raw-or-missing? (nil? registration)
-              preview (value-preview value 600)
+              preview (cached [:preview id] #(value-preview value 600))
               node {:id id :kind :subscription :label (pr-str query-v)
                     :preview (:text preview) :preview-truncated? (:truncated? preview)
                     :token token
                     :complete? (not raw-or-missing?)
                     :reason (when raw-or-missing?
                               "reg-sub-raw, Subscription alpha, or registration before preload")}]
-          (state/remember-value! token value)
           (reduce
             (fn [g [input input-query]]
               (let [with-input (add-subscription g input input-query)
@@ -284,11 +309,33 @@
                        (filterv #(= status (get-in classifications [% :status])) paths)))))
     {} traces))
 
-(defn snapshot [element]
-  (state/reset-values!)
-  ;; Read tracking supplies candidates. Only counterfactual changes to the
-  ;; selected render branch promote a candidate to confirmed provenance.
+(defn- add-discovered-paths
+  "Attach each discovered path to the trace that already holds one of its
+  prefixes (or itself)."
+  [traces discovered]
+  (if (empty? discovered)
+    traces
+    (reduce-kv
+      (fn [result query {:keys [paths] :as analysis}]
+        (let [known (set paths)
+              extra (->> discovered
+                         (remove known)
+                         (filter (fn [path]
+                                   (let [path (vec path)]
+                                     (some #(contains? known (subvec path 0 %))
+                                           (range 1 (count path))))))
+                         vec)]
+          (assoc result query
+                 (cond-> analysis (seq extra) (update :paths #(vec (concat % extra)))))))
+      {} traces)))
+
+(defn prepare
+  "Fast, synchronous part of an analysis: owners, props, subscriptions, and
+  read-tracked candidate paths. Counterfactual verification of the candidates
+  is advanced separately with `step!`."
+  [element]
   (let [{owners :components :keys [warning]} (react/owning-components element)
+        app-db @db/app-db
         components (filterv :reaction owners)
         leaf-component (peek components)
         leaf-id (:id leaf-component)
@@ -308,7 +355,6 @@
                    :when (and (reference-value? value)
                               (contains-indexed-reference? subscription-value references))]
                {:prop-id id :value value :reaction reaction :query query}))
-        sourced-prop-ids (set (map :prop-id subscription-prop-sources))
         relevant-inputs
         (-> (reduce (fn [inputs {:keys [reaction query]}]
                       (assoc inputs query {:reaction reaction :direct? true :props []}))
@@ -320,118 +366,221 @@
                                    (-> (or entry {:reaction reaction :direct? false :props []})
                                        (update :props conj source)))))
                        inputs subscription-prop-sources))))
-        element-id (react/object-id "element" element)
-        element-token (state/new-token!)
-        initial {:nodes {element-id {:id element-id :kind :element
-                                     :label (or (react/element-label element) "No element")
-                                     :preview (shared/bounded-preview element)
-                                     :token element-token}}
-                 :edges #{}}
-        _ (state/remember-value! element-token element)
-        traces (atom {})
-        deadline (when-let [budget @state/analysis-budget-ms]
-                   (+ (js/Date.now) budget))
-        budget-exceeded? (atom false)
         render-oracle (causal/render-oracle element leaf-component)
-        with-components
-        (reduce
-          (fn [graph {:keys [id name reaction adapter]}]
-            (let [component-token (state/new-token!)
-                  graph (add-node graph id
-                                  {:id id :kind :component :label name
-                                   :adapter adapter :token component-token
-                                   :preview (str (cljs.core/name adapter) " Reagent component")})]
-              (state/remember-value! component-token reaction)
-              graph))
-          initial components)
-        with-props
-        (reduce
-          (fn [graph {:keys [id index value]}]
-            (let [token (state/new-token!)
-                  preview (value-preview value 600)
-                  graph (add-node graph id
-                                  {:id id :kind :prop :label (str "arg " (inc index))
-                                   :component-name (:name leaf-component)
-                                   :argument-index index
-                                   :argument-count (count leaf-arguments)
-                                   :preview (:text preview)
-                                   :preview-truncated? (:truncated? preview)
-                                   :complete? (contains? sourced-prop-ids id)
-                                   :reason (when-not (contains? sourced-prop-ids id)
-                                             "Exact prop value; no identity-preserving subscription source was found.")
-                                   :token token})]
-              (state/remember-value! token value)
-              (add-edge graph {:from id :to leaf-id :kind :render-input})))
-          with-components prop-descriptors)
-        with-inputs
-        (reduce-kv
-          (fn [graph query-v {:keys [reaction direct? props]}]
-            (let [sub-id (subscription-id query-v)
-                  with-sub (add-subscription graph reaction query-v)
-                  analysis (or (get @traces query-v)
-                               (let [result (trace-subscription reaction query-v @db/app-db)]
-                                 (swap! traces assoc query-v result)
-                                 result))
-                  trace-map (:traces analysis)
-                  relevant-traces (if direct?
-                                    trace-map
-                                    (refine-prop-traces trace-map (map :value props) @db/app-db))
+        traced
+        (mapv
+          (fn [[query-v {:keys [reaction direct? props] :as input}]]
+            (let [analysis (trace-subscription reaction query-v app-db)
+                  trace-map (:traces analysis)]
+              (assoc input
+                     :query query-v
+                     :relevant-traces (if direct?
+                                        trace-map
+                                        (refine-prop-traces trace-map (map :value props) app-db)))))
+          relevant-inputs)
+        ;; Fields that only the render reads (e.g. of an entity returned by a
+        ;; subscription) become candidates of the trace that reached them.
+        discovered (causal/discover-render-reads
+                     render-oracle (map :reaction direct-inputs) app-db
+                     (->> traced (mapcat #(mapcat :paths (vals (:relevant-traces %)))) distinct))
+        inputs
+        (mapv
+          (fn [{:keys [query reaction props relevant-traces] :as input}]
+            (let [relevant-traces (add-discovered-paths relevant-traces discovered)
                   candidate-paths (->> relevant-traces vals (mapcat :paths) distinct vec)
-                  live-db @db/app-db
-                  baseline-replay (delay (trace-subscription reaction query-v live-db false))
-                  classifications
-                  (causal/classify-paths
-                    {:app-db live-db
-                     :paths candidate-paths
-                     :replay (fn [app-db]
-                               (if (identical? app-db live-db)
-                                 @baseline-replay
-                                 (trace-subscription reaction query-v app-db false
-                                                     (when (:complete? @baseline-replay)
-                                                       @baseline-replay))))
-                     :deadline deadline
-                     :prop-sources props
-                     :oracle render-oracle
-                     :root-reaction reaction})
-                  _ (when (some #(= causal/budget-exceeded-reason (:reason %))
-                                (vals classifications))
-                      (reset! budget-exceeded? true))
-                  confirmed (traces-with-status relevant-traces classifications :confirmed)
-                  inconclusive (traces-with-status relevant-traces classifications :inconclusive)
-                  with-confirmed (add-traces with-sub confirmed @db/app-db :confirmed classifications)
-                  with-uncertain (add-traces with-confirmed inconclusive @db/app-db :inconclusive classifications)
-                  with-render (if direct?
-                                (add-edge with-uncertain {:from sub-id :to leaf-id :kind :render-input})
-                                with-uncertain)]
-              (reduce (fn [g {:keys [prop-id]}]
-                        (add-edge g {:from sub-id :to prop-id :kind :data-input}))
-                      with-render props)))
-          with-props relevant-inputs)
-        component-ids (->> components (map :id) (filter #(contains? (:nodes with-inputs) %)) vec)
-        ownership (concat (map (fn [[parent child]]
-                                 {:from parent :to child :kind :render-ownership})
-                               (partition 2 1 component-ids))
-                          (when-let [last-component (peek component-ids)]
-                            [{:from last-component :to element-id :kind :render-ownership}]))
-        graph (reduce add-edge with-inputs ownership)
-        ordered (shared/deterministic-graph (vals (:nodes graph)) (:edges graph))
-        app-db-paths (mapv :path (filter #(= :app-db-path (:kind %)) (:nodes ordered)))
-        _ (reset! state/app-db-paths app-db-paths)
-        warnings (vec (concat @state/runtime-warnings
-                              (when warning [warning])
-                              (when @budget-exceeded?
-                                [{:code :analysis-budget-exceeded
-                                  :message (str "Analysis stopped after "
-                                                @state/analysis-budget-ms
-                                                " ms; remaining app-db paths are unverified.")}])
-                              (when (and element (empty? components))
-                                [{:code :no-reagent-owner
-                                  :message "No supported owning Reagent component was found."}])))]
-    (assoc ordered
-           :protocol shared/protocol-version
-           :revision @state/revision
-           :selection-generation @state/selection-generation
-           :selection {:label (react/element-label element)}
-           :app-db-tree (projection/app-db-tree @db/app-db app-db-paths @state/app-db-expansions)
-           :truncated? false
-           :warnings warnings)))
+                  baseline-replay (delay (trace-subscription reaction query app-db false))]
+              (assoc input
+                     :relevant-traces relevant-traces
+                     :candidate-paths candidate-paths
+                     ;; Created on first use so the baseline replay runs inside
+                     ;; an analysis slice.
+                     :classifier
+                     (delay
+                       (causal/classifier
+                         {:app-db app-db
+                          :paths candidate-paths
+                          :replay (fn [counterfactual-db]
+                                    (if (identical? counterfactual-db app-db)
+                                      @baseline-replay
+                                      (trace-subscription reaction query counterfactual-db false
+                                                          (when (:complete? @baseline-replay)
+                                                            @baseline-replay))))
+                          :prop-sources props
+                          :oracle render-oracle
+                          :root-reaction reaction})))))
+          traced)]
+    {:element element
+     :app-db app-db
+     ;; Inputs of the selected render at preparation time; see `current?`.
+     :direct-reactions (mapv :reaction direct-inputs)
+     :direct-states (atom (mapv #(.-state ^clj (:reaction %)) direct-inputs))
+     :argv (some-> render-oracle :argv-slot :target (#(.-argv ^clj %)))
+     :checked-db (atom app-db)
+     :warning warning
+     :components components
+     :leaf-component leaf-component
+     :leaf-arguments leaf-arguments
+     :prop-descriptors prop-descriptors
+     :sourced-prop-ids (set (map :prop-id subscription-prop-sources))
+     :inputs inputs
+     :render-oracle render-oracle
+     :total (reduce + (map #(count (:candidate-paths %)) inputs))
+     :cache (atom {})}))
+
+(defn freshness
+  "Whether the analysis still describes the live application.
+  :current - the selected render sees the same subscription states and
+             arguments, and every candidate app-db path holds the identical
+             value, so unrelated app-db changes do not interrupt the analysis.
+  :pending - a subscription of the selected render is dirty and Reagent has not
+             recomputed it yet; a counterfactual render would recompute it from
+             the live app-db, so wait.
+  :stale   - the inputs changed; the analysis must restart."
+  [{:keys [app-db direct-reactions direct-states argv checked-db inputs render-oracle]}]
+  (let [live @db/app-db]
+    (cond
+      (some #(.-dirty? ^clj %) direct-reactions) :pending
+
+      ;; `=`, like Reagent: a subscription recomputed to an equal value does
+      ;; not re-render the component.
+      (not (and (let [live-states (mapv #(.-state ^clj %) direct-reactions)]
+                  (or (every? true? (map identical? @direct-states live-states))
+                      (when (= @direct-states live-states)
+                        (reset! direct-states live-states)
+                        true)))
+                (or (nil? argv)
+                    (identical? argv (some-> (:argv-slot render-oracle) :target
+                                             (#(.-argv ^clj %)))))))
+      :stale
+
+      (identical? live @checked-db) :current
+
+      (every? (fn [{:keys [candidate-paths]}]
+                (every? #(identical? (get-in app-db %) (get-in live %)) candidate-paths))
+              inputs)
+      (do (reset! checked-db live) :current)
+
+      :else :stale)))
+
+(defn done? [ctx]
+  (every? #(or (empty? (:candidate-paths %))
+               (and (realized? (:classifier %)) (causal/classifier-done? @(:classifier %))))
+          (:inputs ctx)))
+
+(defn progress
+  "{:done n :total m} counted in candidate paths across all relevant inputs."
+  [ctx]
+  {:done (reduce + (map (fn [{:keys [classifier]}]
+                          (if (realized? classifier)
+                            (count (causal/classifier-results @classifier))
+                            0))
+                        (:inputs ctx)))
+   :total (:total ctx)})
+
+(defn step!
+  "Run one unit of counterfactual work. Returns true while work remains."
+  [ctx]
+  (if-let [input (first (remove #(or (empty? (:candidate-paths %))
+                                     (and (realized? (:classifier %))
+                                          (causal/classifier-done? @(:classifier %))))
+                                (:inputs ctx)))]
+    (do (causal/classify-step! @(:classifier input))
+        (not (done? ctx)))
+    false))
+
+(defn assemble
+  "Build a snapshot from the paths verified so far. Unverified candidates are
+  omitted until their classification completes."
+  [{:keys [element app-db warning components leaf-component leaf-arguments
+           prop-descriptors sourced-prop-ids inputs cache] :as ctx}]
+  (binding [*job-cache* cache]
+    (let [leaf-id (:id leaf-component)
+          element-id (react/object-id "element" element)
+          initial {:nodes {element-id {:id element-id :kind :element
+                                       :label (or (react/element-label element) "No element")
+                                       :preview (cached [:preview element-id]
+                                                        #(shared/bounded-preview element))
+                                       :token (token-for! element-id element)}}
+                   :edges #{}}
+          with-components
+          (reduce
+            (fn [graph {:keys [id name reaction adapter]}]
+              (add-node graph id
+                        {:id id :kind :component :label name
+                         :adapter adapter :token (token-for! id reaction)
+                         :preview (str (cljs.core/name adapter) " Reagent component")}))
+            initial components)
+          with-props
+          (reduce
+            (fn [graph {:keys [id index value]}]
+              (let [preview (cached [:preview id] #(value-preview value 600))
+                    graph (add-node graph id
+                                    {:id id :kind :prop :label (str "arg " (inc index))
+                                     :component-name (:name leaf-component)
+                                     :argument-index index
+                                     :argument-count (count leaf-arguments)
+                                     :preview (:text preview)
+                                     :preview-truncated? (:truncated? preview)
+                                     :complete? (contains? sourced-prop-ids id)
+                                     :reason (when-not (contains? sourced-prop-ids id)
+                                               "Exact prop value; no identity-preserving subscription source was found.")
+                                     :token (token-for! id value)})]
+                (add-edge graph {:from id :to leaf-id :kind :render-input})))
+            with-components prop-descriptors)
+          with-inputs
+          (reduce
+            (fn [graph {:keys [query reaction direct? props relevant-traces classifier]}]
+              (let [sub-id (subscription-id query)
+                    with-sub (add-subscription graph reaction query)
+                    classifications (if (realized? classifier)
+                                      (causal/classifier-results @classifier)
+                                      {})
+                    confirmed (traces-with-status relevant-traces classifications :confirmed)
+                    inconclusive (traces-with-status relevant-traces classifications :inconclusive)
+                    with-confirmed (add-traces with-sub confirmed app-db :confirmed classifications)
+                    with-uncertain (add-traces with-confirmed inconclusive app-db :inconclusive classifications)
+                    with-render (if direct?
+                                  (add-edge with-uncertain {:from sub-id :to leaf-id :kind :render-input})
+                                  with-uncertain)]
+                (reduce (fn [g {:keys [prop-id]}]
+                          (add-edge g {:from sub-id :to prop-id :kind :data-input}))
+                        with-render props)))
+            with-props inputs)
+          component-ids (->> components (map :id) (filter #(contains? (:nodes with-inputs) %)) vec)
+          ownership (concat (map (fn [[parent child]]
+                                   {:from parent :to child :kind :render-ownership})
+                                 (partition 2 1 component-ids))
+                            (when-let [last-component (peek component-ids)]
+                              [{:from last-component :to element-id :kind :render-ownership}]))
+          graph (reduce add-edge with-inputs ownership)
+          ordered (shared/deterministic-graph (vals (:nodes graph)) (:edges graph))
+          app-db-paths (mapv :path (filter #(= :app-db-path (:kind %)) (:nodes ordered)))
+          _ (reset! state/app-db-paths app-db-paths)
+          warnings (vec (concat @state/runtime-warnings
+                                (when warning [warning])
+                                (when (and element (seq components) (registry/advanced-build?))
+                                  [{:code :advanced-build-names
+                                    :message "Advanced (release) build: component names are minified by Closure and cannot be recovered."}])
+                                (when (and element (empty? components))
+                                  [{:code :no-reagent-owner
+                                    :message "No supported owning Reagent component was found."}])))
+          {:keys [done total]} (progress ctx)]
+      (assoc ordered
+             :protocol shared/protocol-version
+             :revision @state/revision
+             :selection-generation @state/selection-generation
+             :selection {:label (react/element-label element)}
+             :app-db-tree (projection/app-db-tree app-db app-db-paths @state/app-db-expansions)
+             :analysis {:running? (not (done? ctx)) :done done :total total}
+             :truncated? false
+             :warnings warnings))))
+
+(defn snapshot
+  "Analyze element synchronously to completion."
+  [element]
+  (state/reset-values!)
+  (sandbox/run
+    (fn []
+      (let [ctx (prepare element)]
+        (while (step! ctx))
+        (assemble ctx)))))

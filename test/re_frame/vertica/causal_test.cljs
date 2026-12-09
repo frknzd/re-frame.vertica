@@ -1,7 +1,9 @@
 (ns re-frame.vertica.causal-test
   (:require [cljs.test :refer-macros [deftest is]]
+            [goog.object :as gobj]
             [react :as react]
-            [re-frame.vertica.causal :as causal]))
+            [re-frame.vertica.causal :as causal]
+            [re-frame.vertica.react :as vertica-react]))
 
 (deftest normalizes-visible-react-output-without-callback-identities
   (let [output (react/createElement
@@ -52,13 +54,12 @@
     (is (= :confirmed (get-in classifications [[] :status])))
     (is (= 2 @replay-count))))
 
-(defn- classify [{:keys [render-fn route replay deadline]}]
+(defn- classify [{:keys [render-fn route replay]}]
   (causal/classify-paths
     {:app-db {:value 1}
      :paths [[:value]]
      :root-reaction (atom 1)
      :prop-sources []
-     :deadline deadline
      :oracle {:render-fn render-fn
               :route route
               :baseline (first (causal/normalize-nodes (render-fn)))}
@@ -97,10 +98,54 @@
     ;; Only the baseline normalization above renders; no counterfactual does.
     (is (= 1 @renders))))
 
-(deftest exhausted-time-budget-leaves-paths-inconclusive
-  (let [result (classify {:render-fn (fn [] [:div#root "x"])
-                          :route {:root {:tag "div" :id "root" :classes ""} :indices []}
-                          :deadline (dec (js/Date.now))
-                          :replay (fn [db] {:value (:value db) :values {} :complete? true})})]
-    (is (= {:status :inconclusive :reason causal/budget-exceeded-reason}
-           (get result [:value])))))
+(defn- child-view [id] [:span id])
+
+(deftest nested-component-arguments-are-visible
+  (let [order (atom [1 2])
+        render-fn (fn [] [:ul#list (for [id @order] ^{:key id} [child-view id])])
+        result (causal/classify-paths
+                 {:app-db {:order [1 2]}
+                  :paths [[:order]]
+                  :root-reaction (atom [1 2])
+                  :prop-sources []
+                  :oracle {:render-fn render-fn
+                           :route {:root {:tag "UL" :id "list" :classes ""} :indices []}
+                           :baseline (first (causal/normalize-nodes (render-fn)))}
+                  :replay (fn [db]
+                            (reset! order (:order db))
+                            {:value (:order db) :values {[::order] (:order db)} :complete? true})})]
+    ;; Reordering child components changes what the list shows.
+    (is (= :confirmed (get-in result [[:order] :status])))))
+
+(deftest reagent-hiccup-special-forms
+  (let [[fragment-a fragment-b] (causal/normalize-nodes [:<> [:span#a "a"] [:span#b "b"]])
+        [interop] (causal/normalize-nodes [:> (fn Widget []) {:size 2}])]
+    (is (= ["a" "b"] [(get-in fragment-a [:attrs "id"]) (get-in fragment-b [:attrs "id"])]))
+    (is (= :opaque-component (:kind interop)))
+    (is (re-find #"Widget$" (:name interop)))))
+
+(deftest reagent-render-function-is-used-without-as-element
+  (let [realized (atom 0)
+        render (fn [n]
+                 [:ul#rows
+                  (for [i (range n)]
+                    (do (swap! realized inc) ^{:key i} [:li i]))])
+        instance #js {:reagentRender render :props #js {:argv [render 500]}
+                      :cljsRatom #js {}}
+        fiber #js {:tag 1 :stateNode instance}
+        element #js {:tagName "LI" :id "" :className ""}
+        ul #js {:tagName "UL" :id "rows" :className ""}
+        host-ul #js {:tag 5 :return fiber}
+        host-li #js {:tag 5 :return host-ul}]
+    (gobj/set ul "children" #js [element])
+    (gobj/set element "parentElement" ul)
+    (gobj/set ul "__reactFiber$raw" host-ul)
+    (gobj/set element "__reactFiber$raw" host-li)
+    (let [component (vertica-react/direct-reagent-owner ul)
+          oracle (causal/render-oracle element component)]
+      (is (nil? (:error oracle)))
+      (is (= {:kind :element :tag "li" :attrs {} :children [{:kind :text :text "0"}]}
+             (:baseline oracle)))
+      ;; Two determinism renders, each realizing only the selected first row
+      ;; (plus the lazy-seq chunk it belongs to), not all 500.
+      (is (< @realized 100)))))

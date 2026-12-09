@@ -45,6 +45,9 @@ main { height: calc(100vh - 42px); }
 .graph-section.element { --accent: #ffab5b; --section-border: #654324; --section-bg: #281b10; --row-bg: #342314; --row-hover: #412b17; }
 .section-header { min-height: 43px; display: flex; align-items: center; padding: 0 16px; border-bottom: 1px solid color-mix(in srgb, var(--section-border), transparent 20%); }
 .section-title { display: flex; align-items: center; gap: 9px; margin: 0; color: #f1f5f9; font-size: 12px; font-weight: 750; letter-spacing: .08em; }
+.section-progress { margin-left: 8px; color: #9ca8b9; font-size: 10px; letter-spacing: normal; text-transform: none; animation: section-progress-pulse 1.4s ease-in-out infinite; }
+@keyframes section-progress-pulse { 50% { opacity: .45; } }
+@media (prefers-reduced-motion: reduce) { .section-progress { animation: none; } }
 .section-count { display: inline-grid; min-width: 20px; height: 20px; padding: 0 6px; place-items: center; border: 1px solid var(--section-border); border-radius: 10px; color: var(--accent); font-size: 10px; letter-spacing: normal; }
 .column-headings, .node-content { display: grid; grid-template-columns: minmax(240px, 42%) minmax(280px, 1fr); }
 .single-column .column-headings, .single-column .node-content { grid-template-columns: 1fr; }

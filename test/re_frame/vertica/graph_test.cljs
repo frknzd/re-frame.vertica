@@ -133,7 +133,9 @@
         element #js {:tagName "DIV" :id "selected-only" :className ""}]
     (gobj/set element "__reactFiber$inspector-nearest-test" host)
     (let [snapshot (graph/snapshot element)]
-      (is (= #{"[:parent]" "[:selected]"}
+      ;; The child renders (:name inherited); the render-read field is found
+      ;; in addition to the identity-sharing prop source.
+      (is (= #{"[:parent]" "[:parent :name]" "[:selected]"}
              (set (map :label (nodes-of-kind snapshot :app-db-path)))))
       (is (= #{"[:re-frame.vertica.graph-test/parent-only]"
                "[:re-frame.vertica.graph-test/selected-only]"}

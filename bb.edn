@@ -25,6 +25,14 @@
    :task (do (shell "npx shadow-cljs compile bench")
              (shell "node target/bench.js"))}
 
+  bench:browser
+  {:doc "Build the re-frame-10x/tracing bench app and time it in headless Chrome"
+   :task (do (shell "npx shadow-cljs -A:bench compile fixture-bench")
+             (fs/copy (fs/path "fixtures" "bench" "index.html")
+                      (fs/path "dist" "fixtures" "bench" "index.html")
+                      {:replace-existing true})
+             (shell "node scripts/browser-bench.mjs"))}
+
   test
   {:doc "Run the default test suite"
    :task (run 'test:cljs)}

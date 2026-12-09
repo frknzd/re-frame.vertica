@@ -1,9 +1,12 @@
 (ns re-frame.vertica.causal
   (:require [clojure.string :as str]
             [goog.object :as gobj]
-            [re-frame.vertica.react :as react]))
+            [re-frame.vertica.react :as react]
+            [re-frame.vertica.tracker :as tracker]
+            [reagent.impl.component :as reagent-component]))
 
 (def ^:private sentinel ::perturbed)
+(def ^:private tracker-wildcard :re-frame.vertica/all)
 
 (defn- reference-value? [value]
   (or (coll? value) (array? value)))
@@ -175,14 +178,36 @@
         ;; the surrounding level directly.
         (= "symbol" (js* "typeof ~{}" type))
         (flatten-nodes! out (gobj/get (gobj/get value "props") "children"))
-        ;; Nested component elements are deliberately opaque. A selected node
-        ;; inside one has a nearer Reagent owner and is analyzed there.
+        ;; Nested component elements are not rendered: a selected node inside
+        ;; one has a nearer Reagent owner and is analyzed there. Their visible
+        ;; arguments (Reagent argv, other props) still identify what they show,
+        ;; so a reordered or re-parameterized child is a visible change.
         :else (conj! out {:kind :opaque-component
                           :name (or (gobj/get type "displayName") (gobj/get type "name")
-                                    "component")})))
+                                    "component")
+                          :props (visible-attributes (gobj/get value "props"))})))
+
+    ;; Reagent Hiccup special forms.
+    (and (vector? value) (= :<> (first value)))
+    (reduce flatten-nodes! out (drop (if (map? (second value)) 2 1) value))
+
+    (and (vector? value) (contains? #{:> :f> :r>} (first value)))
+    (let [component (second value)]
+      (conj! out {:kind :opaque-component
+                  :name (or (some-> component (gobj/get "displayName"))
+                            (some-> component (gobj/get "name"))
+                            "component")
+                  :props {"argv" (normalize-visible-value (vec (drop 2 value)))}}))
 
     (and (vector? value) (or (keyword? (first value)) (string? (first value))))
     (conj! out (PendingElement. :hiccup value))
+
+    ;; Raw Hiccup component vector, e.g. [row-view id].
+    (and (vector? value) (fn? (first value)))
+    (conj! out {:kind :opaque-component
+                :name (or (gobj/get (first value) "displayName") (gobj/get (first value) "name")
+                          "component")
+                :props {"argv" (normalize-visible-value (vec (rest value)))}})
 
     (array? value) (reduce flatten-nodes! out (array-seq value))
     (and (sequential? value) (not (string? value))) (reduce flatten-nodes! out value)
@@ -246,10 +271,14 @@
   [value]
   (lazy-seq
     (cond
+      (and (vector? value) (= :<> (first value)))
+      (mapcat lazy-flat-nodes (drop (if (map? (second value)) 2 1) value))
+
       (or (array? value)
           (and (sequential? value) (not (string? value))
                (not (and (vector? value)
-                         (or (keyword? (first value)) (string? (first value)))))))
+                         (or (keyword? (first value)) (string? (first value))
+                             (fn? (first value)))))))
       (mapcat lazy-flat-nodes (if (array? value) (array-seq value) value))
 
       (and (react-element? value)
@@ -283,22 +312,46 @@
                     root (:indices route))
             realize-node)))
 
+(defn- raw-render-fn
+  "Call the component's Reagent render function directly, returning its Hiccup
+  instead of React elements. This mirrors reagent.impl.component/wrap-render
+  without `as-element`, so only the selected branch is ever converted and lazy
+  sequences after it stay unrealized."
+  [leaf-component]
+  (when-let [{:keys [instance functional?]} (react/reagent-instance leaf-component)]
+    (fn []
+      (binding [reagent-component/*current-component* instance]
+        (let [f (.-reagentRender ^clj instance)]
+          (cond
+            (true? (.-cljsLegacyRender ^clj instance)) (.call f instance instance)
+            functional? (apply f (.-argv ^clj instance))
+            :else (.apply f instance (to-array (rest (reagent-component/get-argv instance))))))))))
+
+(defn- oracle-for [render-fn route]
+  (let [first-branch (selected-branch (render-fn) route)
+        second-branch (selected-branch (render-fn) route)]
+    (cond
+      (nil? first-branch) {:error "The selected DOM branch was not found in the component output."}
+      (not= first-branch second-branch) {:error "The selected component render output is nondeterministic."}
+      :else {:render-fn render-fn :route route :baseline first-branch})))
+
 (defn render-oracle [element leaf-component]
   (try
     (let [reaction (:reaction leaf-component)
-          render-fn (and reaction (gobj/get reaction "f"))
-          route (react/selected-element-route element leaf-component)]
+          reaction-render (and reaction (.-f ^clj reaction))
+          route (react/selected-element-route element leaf-component)
+          raw (when route
+                (when-let [render-fn (raw-render-fn leaf-component)]
+                  (let [oracle (try (oracle-for render-fn route) (catch :default _ nil))]
+                    (when (and oracle (not (:error oracle))) oracle))))]
       (cond
-        (not (fn? render-fn)) {:error "The selected component render closure is unavailable."}
         (nil? route) {:error "The selected DOM branch could not be mapped to the component output."}
-        :else
-        (let [first-branch (selected-branch (render-fn) route)
-              second-branch (selected-branch (render-fn) route)]
-          (cond
-            (nil? first-branch) {:error "The selected DOM branch was not found in the component output."}
-            (not= first-branch second-branch) {:error "The selected component render output is nondeterministic."}
-            :else {:render-fn render-fn :route route :baseline first-branch
-                   :argv-slot (react/component-argv-slot leaf-component)}))))
+        raw (assoc raw :argv-slot (react/component-argv-slot leaf-component))
+        (not (fn? reaction-render)) {:error "The selected component render closure is unavailable."}
+        :else (let [oracle (oracle-for reaction-render route)]
+                (cond-> oracle
+                  (not (:error oracle))
+                  (assoc :argv-slot (react/component-argv-slot leaf-component))))))
     (catch :default error
       {:error (str "The selected component could not be rendered safely: "
                    (or (ex-message error) error))})))
@@ -307,7 +360,7 @@
   (let [reaction-snapshots
         (reduce-kv (fn [result query reaction]
                      (if (contains? (:values replay) query)
-                       (conj result [query reaction (gobj/get reaction "state")])
+                       (conj result [query reaction (.-state ^clj reaction)])
                        result))
                    [] (:reactions replay))
         slot (:argv-slot oracle)
@@ -320,13 +373,66 @@
                       original-argv))]
     (try
       (doseq [[query reaction _] reaction-snapshots]
-        (gobj/set reaction "state" (get (:values replay) query)))
-      (when slot (gobj/set (:target slot) "argv" next-argv))
+        (set! (.-state ^clj reaction) (get (:values replay) query)))
+      (when slot (set! (.-argv ^clj (:target slot)) next-argv))
       (f)
       (finally
-        (when slot (gobj/set (:target slot) "argv" original-argv))
+        (when slot (set! (.-argv ^clj (:target slot)) original-argv))
         (doseq [[_ reaction state] reaction-snapshots]
-          (gobj/set reaction "state" state))))))
+          (set! (.-state ^clj reaction) state))))))
+
+(defn- identity-index
+  "Collections found in app-db along candidate paths, by identity -> path."
+  [app-db paths]
+  (let [index (js/Map.)]
+    (doseq [path paths
+            depth (range (inc (count path)))
+            :let [prefix (subvec (vec path) 0 depth)]
+            :when (not-any? #(= tracker-wildcard %) prefix)
+            :let [value (get-in app-db prefix)]
+            :when (and (reference-value? value) (not (.has index value)))]
+      (.set index value prefix))
+    index))
+
+(defn- track-value
+  "Wrap the parts of value that are app-db collections in read trackers.
+  Collections built by subscriptions are copied so the app-db values they
+  contain are tracked too; lazy sequences stay lazy."
+  [reads index value]
+  (cond
+    (not (reference-value? value)) value
+    (.has index value) (tracker/tracked reads (.get index value) value)
+    (map? value) (reduce-kv (fn [result k v] (assoc result k (track-value reads index v)))
+                            value value)
+    (vector? value) (with-meta (mapv #(track-value reads index %) value) (meta value))
+    (seq? value) (map #(track-value reads index %) value)
+    :else value))
+
+(defn discover-render-reads
+  "Render the selected component once with its direct subscription values and
+  arguments wrapped in read trackers, and return the app-db paths it reads.
+  Subscriptions often return whole entities whose fields only the render
+  reads; those fields become counterfactual candidates. Returns [] when the
+  render cannot run on tracked values."
+  [{:keys [render-fn route argv-slot] :as oracle} reactions app-db candidate-paths]
+  (if (or (:error oracle) (not (fn? render-fn)))
+    []
+    (let [index (identity-index app-db candidate-paths)
+          reads (tracker/read-log)
+          snapshots (mapv (fn [reaction] [reaction (.-state ^clj reaction)]) reactions)
+          original-argv (:value argv-slot)]
+      (try
+        (doseq [[reaction state] snapshots]
+          (set! (.-state ^clj reaction) (track-value reads index state)))
+        (when argv-slot
+          (set! (.-argv ^clj (:target argv-slot)) (track-value reads index original-argv)))
+        (selected-branch (render-fn) route)
+        (tracker/recorded-paths reads)
+        (catch :default _ [])
+        (finally
+          (when argv-slot (set! (.-argv ^clj (:target argv-slot)) original-argv))
+          (doseq [[reaction state] snapshots]
+            (set! (.-state ^clj reaction) state)))))))
 
 (defn- distinct-values [baseline values]
   (distinct (remove #(= baseline %) values)))
@@ -439,75 +545,107 @@
                         (= value (get baseline-values query))))
                  (:values replayed)))))
 
-(def budget-exceeded-reason
-  "Not verified: the counterfactual analysis time budget was exhausted.")
+(defn- counterfactual-result [{:keys [replay baseline-replay prop-sources oracle]} counterfactual-db]
+  (try
+    (let [replayed (replay counterfactual-db)]
+      (cond
+        (not (:complete? replayed))
+        {:error (or (:reason replayed) "Subscription replay was incomplete.")}
+        (unchanged-replay? baseline-replay replayed)
+        {:changed? false}
+        :else
+        (with-counterfactual-state
+          replayed prop-sources oracle
+          (fn []
+            (let [branch (selected-branch ((:render-fn oracle)) (:route oracle))]
+              {:changed? (or (nil? branch) (not= (:baseline oracle) branch))})))))
+    (catch :default error
+      {:error (or (ex-message error) (str error))})))
 
-(defn- past-deadline? [deadline]
-  (and deadline (> (js/Date.now) deadline)))
+(defn classifier
+  "Incremental counterfactual classification of candidate app-db paths. Each
+  `classify-step!` evaluates at most one counterfactual, so callers can spread
+  the work over many event-loop turns. Live state is fully restored after every
+  step."
+  [{:keys [app-db paths replay prop-sources oracle root-reaction]}]
+  (let [setup (delay
+                (let [oracle-error (:error oracle)
+                      live-root (try @root-reaction (catch :default error error))
+                      baseline-replay (when-not oracle-error
+                                        (try (replay app-db)
+                                             (catch :default error
+                                               {:complete? false
+                                                :reason (or (ex-message error) (str error))})))]
+                  {:baseline-replay baseline-replay
+                   :error (or oracle-error
+                              (when (and (seq prop-sources) (nil? (:argv-slot oracle)))
+                                "The selected component arguments cannot be safely substituted.")
+                              (when-not (:complete? baseline-replay)
+                                (or (:reason baseline-replay) "Subscription replay was incomplete."))
+                              (when (and baseline-replay (not= live-root (:value baseline-replay)))
+                                "Subscription replay does not reproduce the live value."))}))]
+    {:app-db app-db
+     :paths (vec paths)
+     :replay replay
+     :prop-sources prop-sources
+     :oracle oracle
+     :setup setup
+     ;; {:index next-path :current {:path :remaining :successful :failure}
+     ;;  :results {path classification}}
+     :progress (atom {:index 0 :current nil :results {}})}))
+
+(defn classifier-done? [{:keys [paths progress]}]
+  (let [{:keys [index current]} @progress]
+    (and (nil? current) (>= index (count paths)))))
+
+(defn classifier-results [{:keys [progress]}]
+  (:results @progress))
+
+(defn- finish-path [progress path classification]
+  (swap! progress #(-> % (assoc :current nil) (assoc-in [:results path] classification))))
+
+(defn classify-step!
+  "Advance the classifier by one unit of work. Returns true while work remains."
+  [{:keys [app-db paths progress setup] :as classifier}]
+  (let [{:keys [index current]} @progress]
+    (cond
+      current
+      (let [{:keys [path remaining successful failure]} current]
+        ;; Counterfactual databases can be falsey (`false`, `nil`).
+        (if (seq remaining)
+          (let [result (counterfactual-result
+                         (assoc classifier :baseline-replay (:baseline-replay @setup))
+                         (first remaining))]
+            (cond
+              (:changed? result) (finish-path progress path {:status :confirmed})
+              (:error result) (swap! progress assoc :current
+                                     (assoc current :remaining (next remaining)
+                                            :failure (or failure (:error result))))
+              :else (swap! progress assoc :current
+                           (assoc current :remaining (next remaining)
+                                  :successful (inc successful)))))
+          (finish-path progress path
+                       (cond
+                         failure {:status :inconclusive :reason failure}
+                         (pos? successful) {:status :rejected}
+                         :else {:status :inconclusive
+                                :reason "No counterfactual render completed."}))))
+
+      (< index (count paths))
+      (let [path (nth paths index)]
+        (swap! progress assoc :index (inc index))
+        (if-let [setup-error (:error @setup)]
+          (finish-path progress path {:status :inconclusive :reason setup-error})
+          (let [{databases :values reason :reason} (perturbations app-db path)]
+            (if (empty? databases)
+              (finish-path progress path {:status :inconclusive :reason reason})
+              (swap! progress assoc :current {:path path :remaining (seq databases)
+                                              :successful 0 :failure nil}))))))
+    (not (classifier-done? classifier))))
 
 (defn classify-paths
-  "Classify candidate app-db paths. When `deadline` (epoch ms) passes, the
-  remaining candidates are reported as inconclusive instead of blocking the page."
-  [{:keys [app-db paths replay prop-sources oracle root-reaction deadline]}]
-  (let [oracle-error (:error oracle)
-        live-root (try @root-reaction (catch :default error error))
-        baseline-replay (when-not oracle-error
-                          (try (replay app-db)
-                               (catch :default error
-                                 {:complete? false :reason (or (ex-message error) (str error))})))
-        setup-error (or oracle-error
-                        (when (and (seq prop-sources) (nil? (:argv-slot oracle)))
-                          "The selected component arguments cannot be safely substituted.")
-                        (when-not (:complete? baseline-replay)
-                          (or (:reason baseline-replay) "Subscription replay was incomplete."))
-                        (when (and baseline-replay (not= live-root (:value baseline-replay)))
-                          "Subscription replay does not reproduce the live value."))]
-    (into {}
-          (map
-            (fn [path]
-              (cond
-                setup-error
-                [path {:status :inconclusive :reason setup-error}]
-                (past-deadline? deadline)
-                [path {:status :inconclusive :reason budget-exceeded-reason}]
-                :else
-                (let [{databases :values perturbation-error :reason} (perturbations app-db path)]
-                  (if (empty? databases)
-                    [path {:status :inconclusive :reason perturbation-error}]
-                    (loop [remaining (seq databases) successful 0 failure nil]
-                      (cond
-                        (and remaining (past-deadline? deadline))
-                        [path {:status :inconclusive :reason budget-exceeded-reason}]
-
-                        remaining
-                        (let [counterfactual-db (first remaining)
-                              result
-                              (try
-                                (let [replayed (replay counterfactual-db)]
-                                  (cond
-                                    (not (:complete? replayed))
-                                    {:error (or (:reason replayed) "Subscription replay was incomplete.")}
-                                    (unchanged-replay? baseline-replay replayed)
-                                    {:changed? false}
-                                    :else
-                                    (with-counterfactual-state
-                                      replayed prop-sources oracle
-                                      (fn []
-                                        (let [branch (selected-branch ((:render-fn oracle)) (:route oracle))]
-                                          (if (nil? branch)
-                                            {:changed? true}
-                                            {:changed? (not= (:baseline oracle) branch)}))))))
-                                (catch :default error
-                                  {:error (or (ex-message error) (str error))}))]
-                          (cond
-                            (:changed? result) [path {:status :confirmed}]
-                            (:error result) (recur (next remaining) successful (or failure (:error result)))
-                            :else (recur (next remaining) (inc successful) failure)))
-
-                        :else
-                        [path (cond
-                                failure {:status :inconclusive :reason failure}
-                                (pos? successful) {:status :rejected}
-                                :else {:status :inconclusive
-                                       :reason "No counterfactual render completed."})]))))))
-          paths))))
+  "Classify every candidate path synchronously."
+  [options]
+  (let [c (classifier options)]
+    (while (classify-step! c))
+    (classifier-results c)))

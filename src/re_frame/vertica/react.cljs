@@ -51,16 +51,30 @@
           current
           (recur (gobj/get hook "next")))))))
 
+(defn reagent-instance
+  "The object Reagent renders through: the class instance, or the state object
+  of a functional (hooks) component. Holds `reagentRender` and argv."
+  [{:keys [fiber reaction]}]
+  (let [state-node (gobj/get fiber "stateNode")]
+    (cond
+      (and state-node (fn? (.-reagentRender ^clj state-node)))
+      {:instance state-node :functional? false}
+
+      :else
+      (when-let [state (hook-render-state fiber reaction)]
+        (when (fn? (.-reagentRender ^clj state))
+          {:instance state :functional? true})))))
+
 (defn component-argv-slot [{:keys [fiber reaction]}]
   (let [state-node (gobj/get fiber "stateNode")
         class-props (some-> state-node (gobj/get "props"))
         functional-state (hook-render-state fiber reaction)
         target (cond
-                 (and (object? class-props) (some? (gobj/get class-props "argv"))) class-props
-                 (and (object? functional-state) (some? (gobj/get functional-state "argv"))) functional-state
+                 (and (object? class-props) (some? (.-argv ^clj class-props))) class-props
+                 (and (object? functional-state) (some? (.-argv ^clj functional-state))) functional-state
                  :else nil)]
     (when target
-      {:target target :value (gobj/get target "argv")})))
+      {:target target :value (.-argv ^clj target)})))
 
 (defn- function-names [f]
   (when f
@@ -105,9 +119,9 @@
   (let [state (gobj/get fiber "stateNode")
         type (gobj/get fiber "type")
         props (gobj/get fiber "memoizedProps")
-        argv (when props (gobj/get props "argv"))
+        argv (when props (.-argv ^clj props))
         argv-component (when (seq argv) (first argv))
-        reagent-render (some-> state (gobj/get "reagentRender"))
+        reagent-render (when state (.-reagentRender ^clj state))
         constructor (some-> state (gobj/get "constructor"))
         type-render (some-> type (gobj/get "render"))]
     (or (first-useful-name
@@ -122,7 +136,7 @@
 
 (defn component-arguments [fiber]
   (let [props (gobj/get fiber "memoizedProps")
-        argv (when props (gobj/get props "argv"))
+        argv (when props (.-argv ^clj props))
         values (cond
                  (array? argv) (vec (array-seq argv))
                  (sequential? argv) (vec argv)
