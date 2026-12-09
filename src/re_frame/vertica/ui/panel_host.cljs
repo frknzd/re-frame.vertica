@@ -1,6 +1,7 @@
 (ns re-frame.vertica.ui.panel-host
   (:require [goog.object :as gobj]
             [re-frame.vertica.shared :as shared]
+            [re-frame.vertica.state :as vertica-state]
             [re-frame.vertica.ui.panel :as panel]))
 
 (def panel-host-id "__re-frame-vertica-panel")
@@ -342,7 +343,9 @@
                              :detach detach!
                              :attach attach!
                              :isOpen #(boolean (:open? @state))
-                             :isDetached #(boolean (:detached? @state))}]
+                             :isDetached #(boolean (:detached? @state))
+                             :setAnalysisBudget #(reset! vertica-state/analysis-budget-ms
+                                                         (when (number? %) %))}]
                 (.addEventListener inspected-window "keydown" shortcut-handler true)
                 (.addEventListener inspected-window "beforeunload"
                                    #(when-let [popup (:popup @state)]

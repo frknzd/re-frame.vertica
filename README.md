@@ -53,7 +53,7 @@ The panel can also be controlled programmatically:
 
 The same controls are available to browser tooling on `globalThis.__RE_FRAME_VERTICA_PANEL__` as `show()`, `hide()`, `toggle()`, `detach()`, and `attach()`.
 
-The top bar provides parent, child, and sibling navigation; a refresh action; and a persistent setting for purple Reagent component boxes. Choose mode accepts Reagent roots only, temporarily hides the attached panel so the full page is reachable, and suppresses application clicks while active. The selected element keeps its blue page highlight while the panel is open.
+The top bar provides parent, child, and sibling navigation; a refresh action; and a persistent setting for purple Reagent component boxes. Choose mode accepts Reagent roots only, temporarily hides the attached panel so the full page is reachable, and suppresses application clicks while active. Hovered elements are highlighted on the page; the analysis runs once an element is chosen. The selected element keeps its blue page highlight while the panel is open.
 
 When an application script exposes an accessible ClojureScript source map with `sourcesContent`, the panel recovers original component argument names. It also shows a `↗ file.cljs:line` link for the selected component; in an in-page panel that link opens the source URL in a new tab. Cross-origin scripts must permit browser fetches for this optional source-map feature.
 
@@ -98,7 +98,7 @@ React 17 and React 18 each have a separately compiled fixture. Other dependency 
 
 The panel and its bridge run locally in the inspected application's development build. The bridge is used directly by the attached or detached in-application panel and is not exposed as a page-global inspection API. No application data is sent to a service by this project.
 
-Snapshots are not quantity-capped, so selecting a component backed by an exceptionally large dependency set can take significant time and memory. Values, reactions, fibers, and DOM objects stay in the application runtime and are accessed through snapshot-scoped opaque tokens. Counterfactual app-db values never replace the live app-db, and temporarily substituted subscription and argv fields are restored in `finally`.
+Snapshots are not quantity-capped. Counterfactual verification is time-boxed instead: by default it stops after 3000 ms per selection, and any candidate paths it did not reach stay in APP-DB as unverified (inconclusive) with a warning in the status bar. Change or remove the budget with `(re-frame.vertica.preload/set-analysis-budget-ms! 10000)` / `(re-frame.vertica.preload/set-analysis-budget-ms! nil)`, or `__RE_FRAME_VERTICA_PANEL__.setAnalysisBudget(ms)` from browser tooling. Values, reactions, fibers, and DOM objects stay in the application runtime and are accessed through snapshot-scoped opaque tokens. Counterfactual app-db values never replace the live app-db, and temporarily substituted subscription and argv fields are restored in `finally`.
 
 ## Develop and verify
 
@@ -109,7 +109,7 @@ npm ci
 bb verify
 ```
 
-`bb verify` runs the JVM shared-model tests, the ClojureScript tracking and panel tests, the production preload build, and both React fixture builds. Run `bb tasks` to list the individual test, build, version-check, and release tasks. The shipped inspector runtime, including its Reagent/Hiccup panel, panel host, layout logic, tokenizer, and source-map parser, is implemented in ClojureScript. Build output is written under `dist/preload` and `dist/fixtures`.
+`bb verify` runs the JVM shared-model tests, the ClojureScript tracking and panel tests, the production preload build, and both React fixture builds. `bb bench` runs a snapshot timing benchmark against synthetic list, prop, and lookup workloads (set `BENCH_N` to choose a size). Run `bb tasks` to list the individual test, build, version-check, and release tasks. The shipped inspector runtime, including its Reagent/Hiccup panel, panel host, layout logic, tokenizer, and source-map parser, is implemented in ClojureScript. Build output is written under `dist/preload` and `dist/fixtures`.
 
 For a manual fixture test, serve either `dist/fixtures/react17` or `dist/fixtures/react18` over HTTP, focus the page, and press `Ctrl+Shift+V`.
 

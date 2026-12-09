@@ -22,7 +22,10 @@
     (loop [stack [[baseline counterfactual]]]
       (when-let [[before after] (peek stack)]
         (let [stack (pop stack)]
-          (if (or (not (reference-value? before)) (.has seen before))
+          (if (or (not (reference-value? before))
+                  ;; Identical subtrees need no replacement, nor do their children.
+                  (identical? before after)
+                  (.has seen before))
             (recur stack)
             (let [after-by-key (into {} (children after))]
               (.add seen before)
@@ -49,23 +52,39 @@
 (declare replace-references)
 
 (defn- replace-map-references [value replacements seen]
+  ;; Only rebuild entries that changed so unchanged subtrees keep identity.
   (reduce-kv (fn [result key child]
-               (assoc result key (replace-references child replacements seen)))
-             (empty value) value))
+               (let [next-child (replace-references child replacements seen)]
+                 (if (identical? child next-child) result (assoc result key next-child))))
+             value value))
+
+(defn- replace-vector-references [value replacements seen]
+  (reduce-kv (fn [result index child]
+               (let [next-child (replace-references child replacements seen)]
+                 (if (identical? child next-child) result (assoc result index next-child))))
+             value value))
+
+(defn- replace-seq-references [value replacements seen rebuild]
+  (let [items (vec value)
+        replaced (mapv #(replace-references % replacements seen) items)]
+    (if (every? true? (map identical? items replaced))
+      value
+      (rebuild replaced))))
 
 (defn- replace-references [value replacements seen]
   (cond
-    (and (reference-value? value) (.has replacements value)) (.get replacements value)
-    (or (not (reference-value? value)) (.has seen value)) value
+    (not (reference-value? value)) value
+    (.has replacements value) (.get replacements value)
+    (.has seen value) value
     :else
     (do
       (.add seen value)
       (cond
         (map? value) (replace-map-references value replacements seen)
-        (vector? value) (mapv #(replace-references % replacements seen) value)
-        (array? value) (to-array (map #(replace-references % replacements seen) (array-seq value)))
-        (set? value) (into #{} (map #(replace-references % replacements seen)) value)
-        (sequential? value) (doall (map #(replace-references % replacements seen) value))
+        (vector? value) (replace-vector-references value replacements seen)
+        (array? value) (replace-seq-references (array-seq value) replacements seen to-array)
+        (set? value) (replace-seq-references value replacements seen #(into #{} %))
+        (sequential? value) (replace-seq-references value replacements seen seq)
         :else value))))
 
 (defn- event-attribute? [key]
@@ -116,71 +135,132 @@
          (boolean? value) (nil? value)) value
      :else (str value))))
 
+(defonce ^:private hiccup-tag-cache (js/Map.))
+
 (defn- hiccup-tag [tag]
-  (let [raw (name tag)
-        [_ element-tag id suffix] (re-matches #"([^#.]+)(?:#([^\.]+))?(.*)" raw)
-        classes (when (seq suffix) (remove str/blank? (str/split suffix #"\.")))]
-    {:tag (or element-tag raw)
-     :id id
-     :classes (vec classes)}))
-
-(declare normalize-nodes)
-
-(defn- normalize-hiccup [form]
-  (let [descriptor (hiccup-tag (first form))
-        second-value (second form)
-        attributes (if (map? second-value) second-value {})
-        child-start (if (map? second-value) 2 1)
-        attributes (cond-> attributes
-                     (and (:id descriptor) (not (contains? attributes :id)))
-                     (assoc :id (:id descriptor))
-                     (and (seq (:classes descriptor))
-                          (not (or (contains? attributes :class)
-                                   (contains? attributes :className))))
-                     (assoc :class (str/join " " (:classes descriptor))))]
-    {:kind :element
-     :tag (:tag descriptor)
-     :attrs (visible-attributes attributes)
-     :children (vec (mapcat normalize-nodes (drop child-start form)))}))
+  (let [raw (name tag)]
+    (or (.get hiccup-tag-cache raw)
+        (let [[_ element-tag id suffix] (re-matches #"([^#.]+)(?:#([^\.]+))?(.*)" raw)
+              classes (when (seq suffix) (remove str/blank? (str/split suffix #"\.")))
+              descriptor {:tag (or element-tag raw)
+                          :id id
+                          :classes (vec classes)}]
+          (.set hiccup-tag-cache raw descriptor)
+          descriptor))))
 
 (defn- react-element? [value]
   (and value (object? value) (some? (gobj/get value "props"))
        (some? (gobj/get value "type"))))
 
-(defn- normalize-react-element [element]
-  (let [type (gobj/get element "type")
-        props (gobj/get element "props")]
-    (cond
-      (string? type)
-      [{:kind :element
-        :tag type
-        :attrs (visible-attributes props)
-        :children (vec (normalize-nodes (gobj/get props "children")))}]
+;; A host element whose attributes and children have not been normalized yet.
+;; Branch selection only needs the element positions along one route, so the
+;; rest of a (possibly very large) render output is never normalized.
+(deftype ^:private PendingElement [source form])
 
-      ;; A Fragment has no host representation; its visible children occupy
-      ;; the surrounding level directly.
-      (= "symbol" (js* "typeof ~{}" type))
-      (normalize-nodes (gobj/get props "children"))
+(defn- pending-element? [node]
+  (instance? PendingElement node))
 
-      ;; Nested component elements are deliberately opaque. A selected node
-      ;; inside one has a nearer Reagent owner and is analyzed there.
-      :else [{:kind :opaque-component
-              :name (or (gobj/get type "displayName") (gobj/get type "name") "component")}])))
+(defn- flatten-nodes!
+  "Append the visible nodes of value to the transient out. Host elements stay
+  pending; text and opaque component nodes are final."
+  [out value]
+  (cond
+    (nil? value) out
+
+    (react-element? value)
+    (let [type (gobj/get value "type")]
+      (cond
+        (string? type) (conj! out (PendingElement. :react value))
+        ;; A Fragment has no host representation; its visible children occupy
+        ;; the surrounding level directly.
+        (= "symbol" (js* "typeof ~{}" type))
+        (flatten-nodes! out (gobj/get (gobj/get value "props") "children"))
+        ;; Nested component elements are deliberately opaque. A selected node
+        ;; inside one has a nearer Reagent owner and is analyzed there.
+        :else (conj! out {:kind :opaque-component
+                          :name (or (gobj/get type "displayName") (gobj/get type "name")
+                                    "component")})))
+
+    (and (vector? value) (or (keyword? (first value)) (string? (first value))))
+    (conj! out (PendingElement. :hiccup value))
+
+    (array? value) (reduce flatten-nodes! out (array-seq value))
+    (and (sequential? value) (not (string? value))) (reduce flatten-nodes! out value)
+    (or (string? value) (number? value) (keyword? value) (symbol? value))
+    (conj! out {:kind :text :text (str value)})
+    :else out))
+
+(defn- flat-nodes [value]
+  (persistent! (flatten-nodes! (transient []) value)))
+
+(defn- shallow-element
+  "Tag, visible attributes, and raw children of a pending host element."
+  [^PendingElement node]
+  (let [form (.-form node)]
+    (if (= :react (.-source node))
+      (let [props (gobj/get form "props")]
+        {:tag (gobj/get form "type")
+         :attrs (visible-attributes props)
+         :raw-children (gobj/get props "children")})
+      (let [descriptor (hiccup-tag (first form))
+            second-value (second form)
+            attributes (if (map? second-value) second-value {})
+            child-start (if (map? second-value) 2 1)
+            attributes (cond-> attributes
+                         (and (:id descriptor) (not (contains? attributes :id)))
+                         (assoc :id (:id descriptor))
+                         (and (seq (:classes descriptor))
+                              (not (or (contains? attributes :class)
+                                       (contains? attributes :className))))
+                         (assoc :class (str/join " " (:classes descriptor))))]
+        {:tag (:tag descriptor)
+         :attrs (visible-attributes attributes)
+         :raw-children (drop child-start form)}))))
+
+(defn- raw-children [^PendingElement node]
+  (let [form (.-form node)]
+    (if (= :react (.-source node))
+      (gobj/get (gobj/get form "props") "children")
+      (drop (if (map? (second form)) 2 1) form))))
+
+(declare realize-node)
+
+(defn- realize-nodes [value]
+  (mapv realize-node (flat-nodes value)))
+
+(defn- realize-node [node]
+  (if (pending-element? node)
+    (let [{:keys [tag attrs raw-children]} (shallow-element node)]
+      {:kind :element
+       :tag tag
+       :attrs attrs
+       :children (realize-nodes raw-children)})
+    node))
 
 (defn normalize-nodes [value]
-  (cond
-    (nil? value) []
-    (react-element? value) (normalize-react-element value)
-    (and (vector? value) (or (keyword? (first value)) (string? (first value))))
-    [(normalize-hiccup value)]
-    (array? value) (vec (mapcat normalize-nodes (array-seq value)))
-    (and (sequential? value) (not (string? value))) (vec (mapcat normalize-nodes value))
-    (or (string? value) (number? value) (keyword? value) (symbol? value))
-    [{:kind :text :text (str value)}]
-    :else []))
+  (realize-nodes value))
 
-(defn- element-children [node]
-  (filterv #(= :element (:kind %)) (:children node)))
+(defn- lazy-flat-nodes
+  "Lazy equivalent of flat-nodes, so callers can stop before realizing later
+  siblings (often a lazy `for` in the component's render output)."
+  [value]
+  (lazy-seq
+    (cond
+      (or (array? value)
+          (and (sequential? value) (not (string? value))
+               (not (and (vector? value)
+                         (or (keyword? (first value)) (string? (first value)))))))
+      (mapcat lazy-flat-nodes (if (array? value) (array-seq value) value))
+
+      (and (react-element? value)
+           (= "symbol" (js* "typeof ~{}" (gobj/get value "type"))))
+      (lazy-flat-nodes (gobj/get (gobj/get value "props") "children"))
+
+      :else (flat-nodes value))))
+
+(defn- nth-pending-child [node index]
+  (when (and (integer? index) (not (neg? index)))
+    (first (drop index (filter pending-element? (lazy-flat-nodes (raw-children node)))))))
 
 (defn- root-matches? [node {:keys [tag id classes]}]
   (and (= (str/lower-case (str tag)) (str/lower-case (str (:tag node))))
@@ -193,14 +273,15 @@
                                                "")) #"\s+")))))))
 
 (defn- selected-branch [render-value route]
-  (let [roots (filterv #(= :element (:kind %)) (normalize-nodes render-value))
-        matches (filterv #(root-matches? % (:root route)) roots)
+  (let [roots (filterv pending-element? (flat-nodes render-value))
+        matches (filterv #(root-matches? (shallow-element %) (:root route)) roots)
         root (cond
                (= 1 (count matches)) (first matches)
                :else nil)]
-    (reduce (fn [node index]
-              (when node (get (element-children node) index)))
-            root (:indices route))))
+    (some-> (reduce (fn [node index]
+                      (when node (nth-pending-child node index)))
+                    root (:indices route))
+            realize-node)))
 
 (defn render-oracle [element leaf-component]
   (try
@@ -231,8 +312,12 @@
                    [] (:reactions replay))
         slot (:argv-slot oracle)
         original-argv (:value slot)
-        replacements (replacement-index prop-sources replay)
-        next-argv (when slot (replace-references original-argv replacements (js/WeakSet.)))]
+        next-argv (when slot
+                    (if (seq prop-sources)
+                      (replace-references original-argv
+                                          (replacement-index prop-sources replay)
+                                          (js/WeakSet.))
+                      original-argv))]
     (try
       (doseq [[query reaction _] reaction-snapshots]
         (gobj/set reaction "state" (get (:values replay) query)))
@@ -342,8 +427,28 @@
             {:values [] :reason "The candidate path has no replaceable parent in the current app-db."}
             (recur child (rest remaining) (conj frames [cursor key]))))))))
 
+(defn- unchanged-replay?
+  "True when every replayed subscription value equals its baseline. The render
+  closure then sees the same inputs, and Reagent (which propagates only values
+  that are not `=`) would not re-render the component either."
+  [baseline replayed]
+  (let [baseline-values (:values baseline)]
+    (and (= (:value baseline) (:value replayed))
+         (every? (fn [[query value]]
+                   (and (contains? baseline-values query)
+                        (= value (get baseline-values query))))
+                 (:values replayed)))))
+
+(def budget-exceeded-reason
+  "Not verified: the counterfactual analysis time budget was exhausted.")
+
+(defn- past-deadline? [deadline]
+  (and deadline (> (js/Date.now) deadline)))
+
 (defn classify-paths
-  [{:keys [app-db paths replay prop-sources oracle root-reaction]}]
+  "Classify candidate app-db paths. When `deadline` (epoch ms) passes, the
+  remaining candidates are reported as inconclusive instead of blocking the page."
+  [{:keys [app-db paths replay prop-sources oracle root-reaction deadline]}]
   (let [oracle-error (:error oracle)
         live-root (try @root-reaction (catch :default error error))
         baseline-replay (when-not oracle-error
@@ -360,13 +465,21 @@
     (into {}
           (map
             (fn [path]
-              (if setup-error
+              (cond
+                setup-error
                 [path {:status :inconclusive :reason setup-error}]
+                (past-deadline? deadline)
+                [path {:status :inconclusive :reason budget-exceeded-reason}]
+                :else
                 (let [{databases :values perturbation-error :reason} (perturbations app-db path)]
                   (if (empty? databases)
                     [path {:status :inconclusive :reason perturbation-error}]
                     (loop [remaining (seq databases) successful 0 failure nil]
-                      (if remaining
+                      (cond
+                        (and remaining (past-deadline? deadline))
+                        [path {:status :inconclusive :reason budget-exceeded-reason}]
+
+                        remaining
                         (let [counterfactual-db (first remaining)
                               result
                               (try
@@ -374,6 +487,8 @@
                                   (cond
                                     (not (:complete? replayed))
                                     {:error (or (:reason replayed) "Subscription replay was incomplete.")}
+                                    (unchanged-replay? baseline-replay replayed)
+                                    {:changed? false}
                                     :else
                                     (with-counterfactual-state
                                       replayed prop-sources oracle
@@ -388,6 +503,8 @@
                             (:changed? result) [path {:status :confirmed}]
                             (:error result) (recur (next remaining) successful (or failure (:error result)))
                             :else (recur (next remaining) (inc successful) failure)))
+
+                        :else
                         [path (cond
                                 failure {:status :inconclusive :reason failure}
                                 (pos? successful) {:status :rejected}

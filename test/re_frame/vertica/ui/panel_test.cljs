@@ -85,3 +85,20 @@
                [section-view context section {:edges []}])]
     (is (= 5 (count (re-seq #"subscription-level" html))))
     (is (re-find #"LEVEL 4" html))))
+
+(deftest indexed-app-db-associations-match-pattern-scan
+  (let [components-for-db-node (deref #'panel/components-for-db-node)
+        association-index (deref #'panel/association-index)
+        a {:id "a" :label "A"}
+        b {:id "b" :label "B"}
+        patterns [{:path [":items" "0"] :components [a]}
+                  {:path [":items" "__re-frame.vertica-wildcard__"] :components [b]}
+                  {:path [":other"] :components [b]}]
+        scan (r/atom {:app-db-association-patterns patterns})
+        indexed (r/atom {:app-db-association-patterns patterns
+                         :app-db-association-index (association-index patterns)})]
+    (doseq [path [[":items" "0"] [":items" "1"] [":other"] [":missing"]]]
+      (is (= (components-for-db-node {:state scan} {:association-path path})
+             (components-for-db-node {:state indexed} {:association-path path}))))
+    (is (= [a b] (components-for-db-node {:state indexed}
+                                         {:association-path [":items" "0"]})))))

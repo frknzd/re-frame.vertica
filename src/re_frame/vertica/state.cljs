@@ -13,6 +13,9 @@
 (defonce runtime-warnings (atom []))
 (defonce token-prefix (str (random-uuid)))
 (defonce token-counter (atom 0))
+;; Wall-clock budget for counterfactual path verification per snapshot. Paths
+;; left unverified when it runs out are reported as inconclusive. nil disables it.
+(defonce analysis-budget-ms (atom 3000))
 
 (defn bump! [] (swap! revision inc))
 

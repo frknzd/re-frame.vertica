@@ -51,3 +51,56 @@
                       :complete? true})})]
     (is (= :confirmed (get-in classifications [[] :status])))
     (is (= 2 @replay-count))))
+
+(defn- classify [{:keys [render-fn route replay deadline]}]
+  (causal/classify-paths
+    {:app-db {:value 1}
+     :paths [[:value]]
+     :root-reaction (atom 1)
+     :prop-sources []
+     :deadline deadline
+     :oracle {:render-fn render-fn
+              :route route
+              :baseline (first (causal/normalize-nodes (render-fn)))}
+     :replay replay}))
+
+(deftest selected-branch-does-not-realize-later-siblings
+  (let [current (atom 1)
+        realized (atom #{})
+        render-fn (fn []
+                    [:ul#list
+                     (for [index (range 1000)]
+                       (do (swap! realized conj index)
+                           [:li (if (= 2 index) @current index)]))])
+        result (causal/classify-paths
+                 {:app-db {:value 1}
+                  :paths [[:value]]
+                  :root-reaction (atom 1)
+                  :prop-sources []
+                  :oracle {:render-fn render-fn
+                           :route {:root {:tag "UL" :id "list" :classes ""} :indices [2]}
+                           :baseline {:kind :element :tag "li" :attrs {} :children
+                                      [{:kind :text :text "1"}]}}
+                  :replay (fn [db]
+                            (reset! current (:value db))
+                            {:value (:value db) :values {[::value] (:value db)} :complete? true})})]
+    (is (= :confirmed (get-in result [[:value] :status])))
+    (is (< (count @realized) 100))))
+
+(deftest unchanged-subscription-values-skip-rendering
+  (let [renders (atom 0)
+        render-fn (fn [] (swap! renders inc) [:div#root "same"])
+        result (classify {:render-fn render-fn
+                          :route {:root {:tag "div" :id "root" :classes ""} :indices []}
+                          :replay (fn [_] {:value 1 :values {[::value] 1} :complete? true})})]
+    (is (= :rejected (get-in result [[:value] :status])))
+    ;; Only the baseline normalization above renders; no counterfactual does.
+    (is (= 1 @renders))))
+
+(deftest exhausted-time-budget-leaves-paths-inconclusive
+  (let [result (classify {:render-fn (fn [] [:div#root "x"])
+                          :route {:root {:tag "div" :id "root" :classes ""} :indices []}
+                          :deadline (dec (js/Date.now))
+                          :replay (fn [db] {:value (:value db) :values {} :complete? true})})]
+    (is (= {:status :inconclusive :reason causal/budget-exceeded-reason}
+           (get result [:value])))))

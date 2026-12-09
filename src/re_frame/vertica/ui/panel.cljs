@@ -6,6 +6,7 @@
             [re-frame.vertica.ui.edn-tokenizer :as tokenizer]
             [re-frame.vertica.ui.graph-layout :as layout]
             [re-frame.vertica.ui.protocol :as protocol]
+            [re-frame.vertica.shared :as shared]
             [re-frame.vertica.ui.source-args :as source-args]))
 
 (def ^:private poll-interval 150)
@@ -251,10 +252,26 @@
                    (or (:label component) "Anonymous component")])
                 leaves)))))))
 
+(defn- association-index
+  "Index association patterns by exact path so each app-db tree row does not
+  scan every pattern. Wildcard patterns still need matching."
+  [patterns]
+  (reduce (fn [index {:keys [path components] :as pattern}]
+            (if (some #{shared/association-wildcard} path)
+              (update index :wildcard conj pattern)
+              (update-in index [:exact path] into components)))
+          {:exact {} :wildcard []}
+          patterns))
+
 (defn- components-for-db-node [{:keys [state]} node]
-  (->> (:app-db-association-patterns @state)
-       (filter #(layout/app-db-path-matches? (:association-path node) (:path %)))
-       (mapcat :components)
+  (->> (if-let [{:keys [exact wildcard]} (:app-db-association-index @state)]
+         (concat (get exact (:association-path node))
+                 (->> wildcard
+                      (filter #(layout/app-db-path-matches? (:association-path node) (:path %)))
+                      (mapcat :components)))
+         (->> (:app-db-association-patterns @state)
+              (filter #(layout/app-db-path-matches? (:association-path node) (:path %)))
+              (mapcat :components)))
        (reduce #(assoc %1 (:id %2) %2) {})
        vals
        (sort layout/compare-nodes)
@@ -646,16 +663,17 @@
             :empty-message select-element-message
             :navigation (or (:navigation next-graph) {}))
      (sync-subscription-level-state! state sections nodes)
-     (let [associations (layout/build-component-associations nodes edges)]
+     (let [associations (layout/build-component-associations nodes edges)
+           patterns (->> nodes
+                         (filter #(and (= :app-db-path (:kind %))
+                                       (contains? associations (:id %))))
+                         (mapv (fn [node]
+                                 {:path (:association-path node)
+                                  :components (get associations (:id node))})))]
        (swap! state assoc
               :component-associations associations
-              :app-db-association-patterns
-              (->> nodes
-                   (filter #(and (= :app-db-path (:kind %))
-                                 (contains? associations (:id %))))
-                   (mapv (fn [node]
-                           {:path (:association-path node)
-                            :components (get associations (:id node))})))))
+              :app-db-association-patterns patterns
+              :app-db-association-index (association-index patterns)))
      (when (and (number? next-generation)
                 (not= next-generation (:db-selection-generation @state)))
        (reset-app-db-view-state! state)
@@ -813,7 +831,11 @@
             (update-component-boxes-button!
               context (boolean (:component-highlights status)))
             (update-navigation! context (:navigation status))
-            (when (and (not= (:revision status) (:revision @state))
+            ;; Choose mode bumps the revision on every hovered element. Running
+            ;; the synchronous analysis for each would stall pointer handling,
+            ;; so analysis waits until an element is locked or picking ends.
+            (when (and (not (:picker-active status))
+                       (not= (:revision status) (:revision @state))
                        (not= (:revision status) (:failed-revision @state)))
               (request-snapshot! context (:revision status)))))))
     (catch :default error
@@ -1102,7 +1124,8 @@
                        :component-highlights?
                        (component-boxes-preference {:storage storage})
                        :component-associations {}
-                       :app-db-association-patterns []})
+                       :app-db-association-patterns []
+                       :app-db-association-index nil})
         canvas (atom nil)
         context* (atom nil)
         context {:mount-node mount-node

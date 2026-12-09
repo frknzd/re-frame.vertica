@@ -20,6 +20,11 @@
   {:doc "Compile and run the ClojureScript test suite"
    :task (shell "npx shadow-cljs compile test")}
 
+  bench
+  {:doc "Compile and run the snapshot performance benchmark"
+   :task (do (shell "npx shadow-cljs compile bench")
+             (shell "node target/bench.js"))}
+
   test
   {:doc "Run the default test suite"
    :task (run 'test:cljs)}

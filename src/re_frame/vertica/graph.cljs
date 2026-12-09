@@ -52,22 +52,34 @@
   (reset! complete? false)
   (try @reaction (catch :default error error)))
 
-(defn- resolve-signal [signal reads visiting memo traces complete? app-db]
+(defn- resolve-signal [signal ctx reads visiting complete?]
   (cond
-    (identical? signal db/app-db) (if reads (tracker/tracked reads [] app-db) app-db)
-    (reaction-query signal) (replay-subscription-value signal (reaction-query signal)
-                                                       visiting memo traces app-db
-                                                       (some? reads))
-    (vector? signal) (mapv #(resolve-signal % reads visiting memo traces complete? app-db) signal)
+    (identical? signal db/app-db) (if reads (tracker/tracked reads [] (:app-db ctx)) (:app-db ctx))
+    (reaction-query signal) (replay-subscription-value signal (reaction-query signal) ctx visiting)
+    (vector? signal) (mapv #(resolve-signal % ctx reads visiting complete?) signal)
     (map? signal) (reduce-kv (fn [result key value]
-                               (assoc result key (resolve-signal value reads visiting memo traces complete? app-db)))
+                               (assoc result key (resolve-signal value ctx reads visiting complete?)))
                              (empty signal) signal)
-    (array? signal) (mapv #(resolve-signal % reads visiting memo traces complete? app-db) (array-seq signal))
-    (sequential? signal) (doall (map #(resolve-signal % reads visiting memo traces complete? app-db) signal))
+    (array? signal) (mapv #(resolve-signal % ctx reads visiting complete?) (array-seq signal))
+    (sequential? signal) (doall (map #(resolve-signal % ctx reads visiting complete?) signal))
     (satisfies? IDeref signal) (fallback-value signal complete?)
     :else signal))
 
-(defn- replay-subscription-value [reaction query-v visiting memo traces app-db tracking?]
+(defn- baseline-value
+  "Reuse the baseline output of query-v when its replayed inputs equal the
+  baseline inputs. Reagent reactions propagate only values that are not `=`, so
+  the live application would not recompute this subscription either."
+  [baseline query-v inputs]
+  (when baseline
+    (let [baseline-inputs (:inputs baseline)
+          baseline-values (:values baseline)]
+      (when (and (contains? baseline-inputs query-v)
+                 (contains? baseline-values query-v)
+                 (= inputs (get baseline-inputs query-v)))
+        [(get baseline-values query-v)]))))
+
+(defn- replay-subscription-value
+  [reaction query-v {:keys [memo traces inputs-log tracking? baseline] :as ctx} visiting]
   (if (contains? @memo query-v)
     (get @memo query-v)
     (if (contains? visiting query-v)
@@ -82,21 +94,30 @@
             (if (= ::registry/unknown signals)
               (fallback-value reaction complete?)
               (try
-                (let [inputs (resolve-signal signals reads (conj visiting query-v) memo traces complete? app-db)
-                      value (if (some? dyn-v)
-                              ((:computation-fn registration) inputs query-v dyn-v)
-                              ((:computation-fn registration) inputs query-v))]
+                (let [inputs (resolve-signal signals ctx reads (conj visiting query-v) complete?)
+                      reused (when-not tracking? (baseline-value baseline query-v inputs))
+                      value (cond
+                              reused (first reused)
+                              (some? dyn-v) ((:computation-fn registration) inputs query-v dyn-v)
+                              :else ((:computation-fn registration) inputs query-v))]
+                  (when-not tracking? (swap! inputs-log assoc query-v inputs))
                   (swap! memo assoc query-v value)
                   value)
                 (catch :default _ (fallback-value reaction complete?)))))
           (fallback-value reaction complete?))))))
 
 (defn- trace-subscription
-  ([reaction query-v app-db] (trace-subscription reaction query-v app-db true))
-  ([reaction query-v app-db tracking?]
+  ([reaction query-v app-db] (trace-subscription reaction query-v app-db true nil))
+  ([reaction query-v app-db tracking?] (trace-subscription reaction query-v app-db tracking? nil))
+  ([reaction query-v app-db tracking? baseline]
    (let [traces (atom {})
          memo (atom {})
-         value (replay-subscription-value reaction query-v #{} memo traces app-db tracking?)
+         inputs-log (atom {})
+         value (replay-subscription-value
+                 reaction query-v
+                 {:memo memo :traces traces :inputs-log inputs-log :app-db app-db
+                  :tracking? tracking? :baseline baseline}
+                 #{})
          analyses (into {}
                         (map (fn [[query {:keys [reads complete?]}]]
                                [query {:paths (if reads (tracker/recorded-paths reads) [])
@@ -105,6 +126,7 @@
          complete? (every? :complete? (vals analyses))]
      {:value value
       :values @memo
+      :inputs @inputs-log
       :reactions (into {} (map (fn [[query analysis]] [query (:reaction analysis)])) @traces)
       :traces analyses
       :complete? complete?
@@ -307,6 +329,9 @@
                  :edges #{}}
         _ (state/remember-value! element-token element)
         traces (atom {})
+        deadline (when-let [budget @state/analysis-budget-ms]
+                   (+ (js/Date.now) budget))
+        budget-exceeded? (atom false)
         render-oracle (causal/render-oracle element leaf-component)
         with-components
         (reduce
@@ -352,14 +377,25 @@
                                     trace-map
                                     (refine-prop-traces trace-map (map :value props) @db/app-db))
                   candidate-paths (->> relevant-traces vals (mapcat :paths) distinct vec)
+                  live-db @db/app-db
+                  baseline-replay (delay (trace-subscription reaction query-v live-db false))
                   classifications
                   (causal/classify-paths
-                    {:app-db @db/app-db
+                    {:app-db live-db
                      :paths candidate-paths
-                     :replay #(trace-subscription reaction query-v % false)
+                     :replay (fn [app-db]
+                               (if (identical? app-db live-db)
+                                 @baseline-replay
+                                 (trace-subscription reaction query-v app-db false
+                                                     (when (:complete? @baseline-replay)
+                                                       @baseline-replay))))
+                     :deadline deadline
                      :prop-sources props
                      :oracle render-oracle
                      :root-reaction reaction})
+                  _ (when (some #(= causal/budget-exceeded-reason (:reason %))
+                                (vals classifications))
+                      (reset! budget-exceeded? true))
                   confirmed (traces-with-status relevant-traces classifications :confirmed)
                   inconclusive (traces-with-status relevant-traces classifications :inconclusive)
                   with-confirmed (add-traces with-sub confirmed @db/app-db :confirmed classifications)
@@ -383,6 +419,11 @@
         _ (reset! state/app-db-paths app-db-paths)
         warnings (vec (concat @state/runtime-warnings
                               (when warning [warning])
+                              (when @budget-exceeded?
+                                [{:code :analysis-budget-exceeded
+                                  :message (str "Analysis stopped after "
+                                                @state/analysis-budget-ms
+                                                " ms; remaining app-db paths are unverified.")}])
                               (when (and element (empty? components))
                                 [{:code :no-reagent-owner
                                   :message "No supported owning Reagent component was found."}])))]

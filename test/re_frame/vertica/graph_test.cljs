@@ -305,3 +305,30 @@
       (is (false? (:truncated? snapshot)))
       (doseq [reaction [render-reaction subscription]] (ratom/dispose! reaction)))
     (rf/clear-sub ::many-values)))
+
+(deftest counterfactual-replay-reuses-subscriptions-with-unchanged-inputs
+  (gobj/set js/globalThis "React" #js {:version "18.3.1"})
+  (reset! db/app-db {:items [3 1 2] :label "Items"})
+  (let [sorts (atom 0)]
+    (rf/reg-sub ::items (fn [db _] (:items db)))
+    (rf/reg-sub ::label (fn [db _] (:label db)))
+    (rf/reg-sub ::sorted :<- [::items] (fn [items _] (swap! sorts inc) (vec (sort items))))
+    (rf/reg-sub ::view :<- [::sorted] :<- [::label]
+                (fn [[sorted label] _] (str label ": " (pr-str sorted))))
+    (let [subscription (rf/subscribe [::view])
+          render-reaction (capturing-reaction #(let [view @subscription]
+                                                 [:article#selected.card view]))
+          _ (reset! sorts 0)
+          snapshot (graph/snapshot (mock-element render-reaction))
+          labels (set (map :label (nodes-of-kind snapshot :app-db-path)))]
+      (is (contains? labels "[:label]"))
+      (is (every? #(= :confirmed (:evidence %)) (nodes-of-kind snapshot :app-db-path)))
+      ;; Perturbing [:label] leaves ::sorted's input unchanged, so its baseline
+      ;; value is reused. Sorting happens only in the tracked pass, the baseline
+      ;; replay, and once per (first-variant confirmed) item path.
+      (let [item-paths (count (filter #(= :items (first (:path %)))
+                                      (nodes-of-kind snapshot :app-db-path)))]
+        (is (= 3 item-paths))
+        (is (= (+ 2 item-paths) @sorts)))
+      (doseq [reaction [render-reaction subscription]] (ratom/dispose! reaction))))
+  (doseq [id [::items ::label ::sorted ::view]] (rf/clear-sub id)))

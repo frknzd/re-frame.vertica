@@ -13,6 +13,11 @@
    :ns-regexp "-test$"
    :autorun true}
 
+  :bench
+  {:target :node-script
+   :output-to "target/bench.js"
+   :main re-frame.vertica.bench/main}
+
   :fixture-react17
   {:target :browser
    :output-dir "dist/fixtures/react17/js"
