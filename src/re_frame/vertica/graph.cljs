@@ -92,21 +92,251 @@
     (satisfies? IDeref signal) (fallback-value signal complete?)
     :else signal))
 
-(defn- baseline-value
-  "Reuse the baseline output of query-v when its replayed inputs equal the
-  baseline inputs. Reagent reactions propagate only values that are not `=`, so
-  the live application would not recompute this subscription either."
-  [baseline query-v inputs]
-  (when baseline
-    (let [baseline-inputs (:inputs baseline)
-          baseline-values (:values baseline)]
-      (when (and (contains? baseline-inputs query-v)
-                 (contains? baseline-values query-v)
-                 (= inputs (get baseline-inputs query-v)))
-        [(get baseline-values query-v)]))))
+(defn- paths-overlap?
+  "True when two paths share a prefix (with wildcard matching any segment), so a
+  perturbation at one can affect a read at the other."
+  [a b]
+  (let [n (min (count a) (count b))]
+    (loop [i 0]
+      (if (< i n)
+        (let [sa (nth a i)
+              sb (nth b i)]
+          (if (or (= sa sb) (= shared/wildcard sa) (= shared/wildcard sb))
+            (recur (inc i))
+            false))
+        true))))
+
+(defn- read-paths-affected?
+  "True when any path in `perturbed-paths` can affect a layer-2 subscription
+  whose tracked reads are `read-paths`."
+  [read-paths perturbed-paths]
+  (if (or (nil? read-paths) (nil? perturbed-paths))
+    true
+    (boolean
+      (some (fn [p]
+              (some #(paths-overlap? % p) read-paths))
+            perturbed-paths))))
+
+(deftype ^:private SubSlot [index])
+
+(def ^:private app-db-sentinel #js {})
+
+(deftype ^:private ReplayStep
+  [query reaction fallback? complete? computation-fn dyn-v kind
+   sub-slot sub-slots tmpl reads-db? dep-slots read-paths])
+
+(defn- compile-signal-template [signal compile-sub! reads-db? dep-slots complete?]
+  (cond
+    (identical? signal db/app-db)
+    (do (vreset! reads-db? true) app-db-sentinel)
+
+    (reaction-query signal)
+    (let [slot (compile-sub! signal (reaction-query signal))]
+      (.push dep-slots slot)
+      (SubSlot. slot))
+
+    (vector? signal)
+    (mapv #(compile-signal-template % compile-sub! reads-db? dep-slots complete?) signal)
+
+    (map? signal)
+    (reduce-kv (fn [result key value]
+                 (assoc result key (compile-signal-template value compile-sub! reads-db? dep-slots complete?)))
+               (empty signal) signal)
+
+    (array? signal)
+    (mapv #(compile-signal-template % compile-sub! reads-db? dep-slots complete?) (array-seq signal))
+
+    (sequential? signal)
+    (doall (map #(compile-signal-template % compile-sub! reads-db? dep-slots complete?) signal))
+
+    (satisfies? IDeref signal)
+    (do (vreset! complete? false) (fallback-value signal complete?))
+
+    :else signal))
+
+(defn- eval-signal-template [tmpl app-db values]
+  (cond
+    (identical? tmpl app-db-sentinel) app-db
+    (instance? SubSlot tmpl) (aget values (.-index ^SubSlot tmpl))
+    (vector? tmpl) (mapv #(eval-signal-template % app-db values) tmpl)
+    (map? tmpl) (reduce-kv (fn [res k v] (assoc res k (eval-signal-template v app-db values)))
+                           (empty tmpl) tmpl)
+    (sequential? tmpl) (doall (map #(eval-signal-template % app-db values) tmpl))
+    :else tmpl))
+
+(defn- compile-replay-plan
+  "Compile the subscription DAG rooted at `reaction`/`query-v` into a flat
+  topologically-ordered JS array of ReplayStep objects so counterfactual replays
+  do not allocate atoms, re-invoke `input-signals`, or rebuild trace maps."
+  [reaction query-v trace-map]
+  (let [steps #js []
+        query->slot (atom {})
+        visiting (atom #{})
+        compile-sub!
+        (fn compile-sub! [rx q]
+          (if-let [existing (get @query->slot q)]
+            existing
+            (if (contains? @visiting q)
+              (let [slot (alength steps)]
+                (.push steps (ReplayStep. q rx true false nil nil nil nil nil nil false nil nil))
+                (swap! query->slot assoc q slot)
+                slot)
+              (do
+                (swap! visiting conj q)
+                (let [registration (get @state/registrations (query-id q))
+                      dyn-v (when (and registration (= q (:latest-query registration)))
+                              (:latest-dyn registration))
+                      signals (if registration
+                                (registry/input-signals registration q dyn-v)
+                                ::registry/unknown)
+                      step
+                      (if (or (nil? registration) (= ::registry/unknown signals))
+                        (ReplayStep. q rx true false nil nil nil nil nil nil false nil nil)
+                        (let [reads-db? (volatile! false)
+                              dep-slots #js []
+                              complete? (volatile! true)
+                              tmpl (compile-signal-template signals compile-sub! reads-db? dep-slots complete?)
+                              kind (cond
+                                     (identical? tmpl app-db-sentinel) :app-db
+                                     (instance? SubSlot tmpl) :sub
+                                     (and (vector? tmpl) (every? #(instance? SubSlot %) tmpl)) :sub-vec
+                                     :else :general)
+                              trace-entry (get trace-map q)
+                              read-paths (when (and @reads-db? (:complete? trace-entry)
+                                                    (<= (count (:paths trace-entry)) 32))
+                                           (:paths trace-entry))]
+                          (ReplayStep. q rx false @complete?
+                                       (:computation-fn registration) dyn-v kind
+                                       (when (= kind :sub) (.-index ^SubSlot tmpl))
+                                       (when (= kind :sub-vec)
+                                         (let [arr #js []]
+                                           (doseq [^SubSlot s tmpl] (.push arr (.-index s)))
+                                           arr))
+                                       tmpl @reads-db? dep-slots read-paths)))
+                      slot (alength steps)]
+                  (.push steps step)
+                  (swap! query->slot assoc q slot)
+                  (swap! visiting disj q)
+                  slot)))))]
+    (compile-sub! reaction query-v)
+    (let [n (alength steps)
+          reactions (loop [i 0 acc {}]
+                      (if (< i n)
+                        (let [^ReplayStep s (aget steps i)]
+                          (recur (inc i) (assoc acc (.-query s) (.-reaction s))))
+                        acc))
+          all-complete? (loop [i 0]
+                          (if (< i n)
+                            (let [^ReplayStep s (aget steps i)]
+                              (if (.-complete? s) (recur (inc i)) false))
+                            true))]
+      {:steps steps
+       :count n
+       :reactions reactions
+       :complete? all-complete?})))
+
+(defn- run-replay-plan
+  "Execute a compiled replay plan against `app-db`. When `baseline-values` (a JS
+  array from the baseline run) is supplied, skips subscriptions whose inputs are
+  unchanged and layer-2 subscriptions whose read paths do not overlap
+  `perturbed-paths`."
+  [plan app-db baseline-values perturbed-paths]
+  (let [steps (:steps plan)
+        n (:count plan)
+        values (js/Array. n)
+        changed (when baseline-values (js/Uint8Array. n))]
+    (loop [i 0
+           complete? (:complete? plan)
+           any-changed? false]
+      (if (< i n)
+        (let [^ReplayStep step (aget steps i)]
+          (if (.-fallback? step)
+            (let [v (try @(.-reaction step) (catch :default error error))]
+              (aset values i v)
+              (let [ch? (if baseline-values
+                          (not (or (identical? v (aget baseline-values i))
+                                   (= v (aget baseline-values i))))
+                          true)]
+                (when changed (aset changed i (if ch? 1 0)))
+                (recur (inc i) false (or any-changed? ch?))))
+            (let [kind (.-kind step)
+                  skip?
+                  (and baseline-values
+                       (case kind
+                         :app-db
+                         (and (some? (.-read-paths step))
+                              (not (read-paths-affected? (.-read-paths step) perturbed-paths)))
+                         :sub
+                         (zero? (aget changed (.-sub-slot step)))
+                         :sub-vec
+                         (let [slots (.-sub-slots step)
+                               m (alength slots)]
+                           (loop [j 0]
+                             (if (< j m)
+                               (if (zero? (aget changed (aget slots j)))
+                                 (recur (inc j))
+                                 false)
+                               true)))
+                         :general
+                         (and (not (.-reads-db? step))
+                              (let [slots (.-dep-slots step)
+                                    m (alength slots)]
+                                (loop [j 0]
+                                  (if (< j m)
+                                    (if (zero? (aget changed (aget slots j)))
+                                      (recur (inc j))
+                                      false)
+                                    true))))))]
+              (if skip?
+                (do
+                  (aset values i (aget baseline-values i))
+                  (aset changed i 0)
+                  (recur (inc i) complete? any-changed?))
+                (let [inputs (case kind
+                               :app-db app-db
+                               :sub (aget values (.-sub-slot step))
+                               :sub-vec (let [slots (.-sub-slots step)
+                                              m (alength slots)
+                                              out (transient [])]
+                                          (loop [j 0]
+                                            (if (< j m)
+                                              (do (conj! out (aget values (aget slots j)))
+                                                  (recur (inc j)))
+                                              (persistent! out))))
+                               :general (eval-signal-template (.-tmpl step) app-db values))
+                      f (.-computation-fn step)
+                      q (.-query step)
+                      dyn-v (.-dyn-v step)
+                      res (try
+                            #js [true (if (some? dyn-v) (f inputs q dyn-v) (f inputs q))]
+                            (catch :default _
+                              #js [false (try @(.-reaction step) (catch :default e e))]))
+                      ok? (aget res 0)
+                      v (aget res 1)]
+                  (aset values i v)
+                  (let [ch? (if baseline-values
+                              (not (or (identical? v (aget baseline-values i))
+                                       (= v (aget baseline-values i))))
+                              true)]
+                    (when changed (aset changed i (if ch? 1 0)))
+                    (recur (inc i) (and complete? ok?) (or any-changed? ch?))))))))
+        (if (and baseline-values complete? (not any-changed?))
+          {:complete? true :unchanged? true}
+          (let [values-map (loop [i 0 acc (transient {})]
+                             (if (< i n)
+                               (let [^ReplayStep s (aget steps i)]
+                                 (recur (inc i) (assoc! acc (.-query s) (aget values i))))
+                               (persistent! acc)))]
+            {:value (when (pos? n) (aget values (dec n)))
+             :values values-map
+             :values-array values
+             :reactions (:reactions plan)
+             :complete? complete?
+             :unchanged? false
+             :reason (when-not complete? "Subscription replay was incomplete.")}))))))
 
 (defn- replay-subscription-value
-  [reaction query-v {:keys [memo traces inputs-log tracking? baseline] :as ctx} visiting]
+  [reaction query-v {:keys [memo traces tracking?] :as ctx} visiting]
   (if (contains? @memo query-v)
     (get @memo query-v)
     (if (contains? visiting query-v)
@@ -122,28 +352,22 @@
               (fallback-value reaction complete?)
               (try
                 (let [inputs (resolve-signal signals ctx reads (conj visiting query-v) complete?)
-                      reused (when-not tracking? (baseline-value baseline query-v inputs))
-                      value (cond
-                              reused (first reused)
-                              (some? dyn-v) ((:computation-fn registration) inputs query-v dyn-v)
-                              :else ((:computation-fn registration) inputs query-v))]
-                  (when-not tracking? (swap! inputs-log assoc query-v inputs))
+                      value (if (some? dyn-v)
+                              ((:computation-fn registration) inputs query-v dyn-v)
+                              ((:computation-fn registration) inputs query-v))]
                   (swap! memo assoc query-v value)
                   value)
                 (catch :default _ (fallback-value reaction complete?)))))
           (fallback-value reaction complete?))))))
 
 (defn- trace-subscription
-  ([reaction query-v app-db] (trace-subscription reaction query-v app-db true nil))
-  ([reaction query-v app-db tracking?] (trace-subscription reaction query-v app-db tracking? nil))
-  ([reaction query-v app-db tracking? baseline]
+  ([reaction query-v app-db] (trace-subscription reaction query-v app-db true))
+  ([reaction query-v app-db tracking?]
    (let [traces (atom {})
          memo (atom {})
-         inputs-log (atom {})
          value (replay-subscription-value
                  reaction query-v
-                 {:memo memo :traces traces :inputs-log inputs-log :app-db app-db
-                  :tracking? tracking? :baseline baseline}
+                 {:memo memo :traces traces :app-db app-db :tracking? tracking?}
                  #{})
          analyses (into {}
                         (map (fn [[query {:keys [reads complete?]}]]
@@ -153,7 +377,6 @@
          complete? (every? :complete? (vals analyses))]
      {:value value
       :values @memo
-      :inputs @inputs-log
       :reactions (into {} (map (fn [[query analysis]] [query (:reaction analysis)])) @traces)
       :traces analyses
       :complete? complete?
@@ -173,25 +396,27 @@
 (defn- add-paths [graph sub-id analysis app-db evidence classifications]
   (reduce
     (fn [g path]
-      (let [id (shared/stable-id :app-db-path path)
+      (let [id (cached [:path-id path] #(shared/stable-id :app-db-path path))
             existing (get-in g [:nodes id])
-            value (when-not existing (path-value app-db path))
-            token (when-not existing (token-for! id value))
-            preview (when-not existing (cached [:preview id] #(value-preview value 1200)))
             with-node
             (cond
               (nil? existing)
-              (do
+              (let [base (cached [:path-node id]
+                                 (fn []
+                                   (let [value (path-value app-db path)
+                                         token (token-for! id value)
+                                         preview (value-preview value 1200)]
+                                     {:id id :kind :app-db-path :label (shared/path-label path)
+                                      :path path
+                                      :association-path (shared/association-path path)
+                                      :specificity (count path)
+                                      :preview (:text preview)
+                                      :preview-truncated? (:truncated? preview)
+                                      :token token})))]
                 (add-node g id
-                          {:id id :kind :app-db-path :label (shared/path-label path)
-                           :path path
-                           :evidence evidence
-                           :reason (get-in classifications [path :reason])
-                           :association-path (shared/association-path path)
-                           :specificity (count path)
-                           :preview (:text preview)
-                           :preview-truncated? (:truncated? preview)
-                           :token token}))
+                          (assoc base
+                                 :evidence evidence
+                                 :reason (get-in classifications [path :reason]))))
 
               (and (= evidence :confirmed) (not= :confirmed (:evidence existing)))
               (-> g
@@ -374,6 +599,7 @@
                   trace-map (:traces analysis)]
               (assoc input
                      :query query-v
+                     :trace-map trace-map
                      :relevant-traces (if direct?
                                         trace-map
                                         (refine-prop-traces trace-map (map :value props) app-db)))))
@@ -388,7 +614,8 @@
           (fn [{:keys [query reaction props relevant-traces] :as input}]
             (let [relevant-traces (add-discovered-paths relevant-traces discovered)
                   candidate-paths (->> relevant-traces vals (mapcat :paths) distinct vec)
-                  baseline-replay (delay (trace-subscription reaction query app-db false))]
+                  plan (delay (compile-replay-plan reaction query (:trace-map input)))
+                  baseline-replay (delay (run-replay-plan @plan app-db nil nil))]
               (assoc input
                      :relevant-traces relevant-traces
                      :candidate-paths candidate-paths
@@ -402,9 +629,17 @@
                           :replay (fn [counterfactual-db]
                                     (if (identical? counterfactual-db app-db)
                                       @baseline-replay
-                                      (trace-subscription reaction query counterfactual-db false
-                                                          (when (:complete? @baseline-replay)
-                                                            @baseline-replay))))
+                                      (run-replay-plan @plan counterfactual-db
+                                                       (when (:complete? @baseline-replay)
+                                                         (:values-array @baseline-replay))
+                                                       nil)))
+                          :replay-with-paths (fn [counterfactual-db perturbed-paths]
+                                               (if (identical? counterfactual-db app-db)
+                                                 @baseline-replay
+                                                 (run-replay-plan @plan counterfactual-db
+                                                                  (when (:complete? @baseline-replay)
+                                                                    (:values-array @baseline-replay))
+                                                                  perturbed-paths)))
                           :prop-sources props
                           :oracle render-oracle
                           :root-reaction reaction})))))

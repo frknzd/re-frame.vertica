@@ -149,3 +149,54 @@
       ;; Two determinism renders, each realizing only the selected first row
       ;; (plus the lazy-seq chunk it belongs to), not all 500.
       (is (< @realized 100)))))
+
+(deftest group-testing-rejects-sparse-paths-in-sublinear-replays
+  (let [n 100
+        target 73
+        db {:items (mapv (fn [i] {:id i :label (str "item-" i)}) (range n))}
+        paths (mapv (fn [i] [:items i :label]) (range n))
+        replays (atom 0)
+        current (atom (get-in db [:items target :label]))
+        render-fn (fn [] [:div#item @current])
+        result (causal/classify-paths
+                 {:app-db db
+                  :paths paths
+                  :root-reaction (atom @current)
+                  :prop-sources []
+                  :oracle {:render-fn render-fn
+                           :route {:root {:tag "div" :id "item" :classes ""} :indices []}
+                           :baseline (first (causal/normalize-nodes (render-fn)))}
+                  :replay (fn [counterfactual-db]
+                            (swap! replays inc)
+                            (let [v (get-in counterfactual-db [:items target :label])]
+                              (reset! current v)
+                              {:value v :values {[::item] v} :complete? true}))})]
+    (is (= :confirmed (get-in result [[:items target :label] :status])))
+    (is (= (dec n) (count (filter #(= :rejected (:status %)) (vals result)))))
+    ;; Naive testing would take 1 + 99*3 + 1 = 299 replays; group testing takes far fewer.
+    (is (< @replays 60))))
+
+(deftest group-testing-isolates-throwing-path-without-affecting-siblings
+  (let [db {:a "ok" :b "ok" :c "ok" :d "ok" :e "ok"}
+        paths [[:a] [:b] [:c] [:d] [:e]]
+        current (atom "ok")
+        render-fn (fn [] [:div#item @current])
+        result (causal/classify-paths
+                 {:app-db db
+                  :paths paths
+                  :root-reaction (atom "ok")
+                  :prop-sources []
+                  :oracle {:render-fn render-fn
+                           :route {:root {:tag "div" :id "item" :classes ""} :indices []}
+                           :baseline (first (causal/normalize-nodes (render-fn)))}
+                  :replay (fn [counterfactual-db]
+                            (when (not= "ok" (:d counterfactual-db))
+                              (throw (js/Error. "d blew up")))
+                            (let [v (:e counterfactual-db)]
+                              (reset! current v)
+                              {:value v :values {[::e] v} :complete? true}))})]
+    (is (= :rejected (get-in result [[:a] :status])))
+    (is (= :rejected (get-in result [[:b] :status])))
+    (is (= :rejected (get-in result [[:c] :status])))
+    (is (= :inconclusive (get-in result [[:d] :status])))
+    (is (= :confirmed (get-in result [[:e] :status])))))

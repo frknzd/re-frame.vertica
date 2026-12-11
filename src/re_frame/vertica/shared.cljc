@@ -51,13 +51,19 @@
 (def ^:private preview-print-length 4)
 (def ^:private preview-print-level 7)
 
+(defn- scalar-value? [value]
+  (or (nil? value) (boolean? value) (number? value)
+      (string? value) (keyword? value) (symbol? value)))
+
 (defn- formatted-value [value bounded?]
-  (-> (binding [pprint/*print-right-margin* 72
-                pprint/*print-miser-width* 48
-                *print-length* (when bounded? preview-print-length)
-                *print-level* (when bounded? preview-print-level)]
-        (with-out-str (pprint/pprint value)))
-      (str/replace #"\n$" "")))
+  (if (scalar-value? value)
+    (pr-str value)
+    (-> (binding [pprint/*print-right-margin* 72
+                  pprint/*print-miser-width* 48
+                  *print-length* (when bounded? preview-print-length)
+                  *print-level* (when bounded? preview-print-level)]
+          (with-out-str (pprint/pprint value)))
+        (str/replace #"\n$" ""))))
 
 (defn- structurally-truncated?
   ([value] (structurally-truncated? value 0))

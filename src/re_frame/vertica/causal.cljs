@@ -30,15 +30,39 @@
                   (identical? before after)
                   (.has seen before))
             (recur stack)
-            (let [after-by-key (into {} (children after))]
+            (do
               (.add seen before)
               (.set replacements before after)
               (recur
-                (reduce (fn [result [key child]]
-                          (if (contains? after-by-key key)
-                            (conj result [child (get after-by-key key)])
-                            result))
-                        stack (children before))))))))))
+                (cond
+                  (and (map? before) (map? after))
+                  (reduce-kv (fn [result k child]
+                               (if (contains? after k)
+                                 (conj result [child (get after k)])
+                                 result))
+                             stack before)
+
+                  (and (vector? before) (vector? after))
+                  (let [n (min (count before) (count after))]
+                    (loop [i 0 result stack]
+                      (if (< i n)
+                        (recur (inc i) (conj result [(nth before i) (nth after i)]))
+                        result)))
+
+                  (and (array? before) (array? after))
+                  (let [n (min (alength before) (alength after))]
+                    (loop [i 0 result stack]
+                      (if (< i n)
+                        (recur (inc i) (conj result [(aget before i) (aget after i)]))
+                        result)))
+
+                  :else
+                  (let [after-by-key (into {} (children after))]
+                    (reduce (fn [result [key child]]
+                              (if (contains? after-by-key key)
+                                (conj result [child (get after-by-key key)])
+                                result))
+                            stack (children before))))))))))))
 
 (defn- replacement-index [prop-sources replay]
   (reduce
@@ -265,48 +289,136 @@
 (defn normalize-nodes [value]
   (realize-nodes value))
 
-(defn- lazy-flat-nodes
-  "Lazy equivalent of flat-nodes, so callers can stop before realizing later
-  siblings (often a lazy `for` in the component's render output)."
-  [value]
-  (lazy-seq
-    (cond
-      (and (vector? value) (= :<> (first value)))
-      (mapcat lazy-flat-nodes (drop (if (map? (second value)) 2 1) value))
+(defn- find-nth-host-child
+  "Walk raw children without allocating PendingElements or lazy-seqs for
+  skipped siblings. Returns the PendingElement at index (decrementing counter[0]),
+  or nil if fewer than index+1 host elements exist."
+  [value counter]
+  (cond
+    (nil? value) nil
 
-      (or (array? value)
-          (and (sequential? value) (not (string? value))
-               (not (and (vector? value)
-                         (or (keyword? (first value)) (string? (first value))
-                             (fn? (first value)))))))
-      (mapcat lazy-flat-nodes (if (array? value) (array-seq value) value))
+    (vector? value)
+    (let [head (nth value 0 nil)]
+      (cond
+        (keyword? head)
+        (cond
+          (= :<> head)
+          (let [n (count value)
+                start (if (and (> n 1) (map? (nth value 1))) 2 1)]
+            (loop [i start]
+              (when (< i n)
+                (or (find-nth-host-child (nth value i) counter)
+                    (recur (inc i))))))
 
-      (and (react-element? value)
-           (= "symbol" (js* "typeof ~{}" (gobj/get value "type"))))
-      (lazy-flat-nodes (gobj/get (gobj/get value "props") "children"))
+          (or (= :> head) (= :f> head) (= :r> head))
+          nil
 
-      :else (flat-nodes value))))
+          :else
+          (let [rem (aget counter 0)]
+            (if (zero? rem)
+              (PendingElement. :hiccup value)
+              (do (aset counter 0 (dec rem)) nil))))
+
+        (string? head)
+        (let [rem (aget counter 0)]
+          (if (zero? rem)
+            (PendingElement. :hiccup value)
+            (do (aset counter 0 (dec rem)) nil)))
+
+        (fn? head)
+        nil
+
+        :else
+        (let [n (count value)]
+          (loop [i 0]
+            (when (< i n)
+              (or (find-nth-host-child (nth value i) counter)
+                  (recur (inc i))))))))
+
+    (react-element? value)
+    (let [type (gobj/get value "type")]
+      (cond
+        (string? type)
+        (let [rem (aget counter 0)]
+          (if (zero? rem)
+            (PendingElement. :react value)
+            (do (aset counter 0 (dec rem)) nil)))
+
+        (= "symbol" (js* "typeof ~{}" type))
+        (find-nth-host-child (gobj/get (gobj/get value "props") "children") counter)
+
+        :else nil))
+
+    (array? value)
+    (let [n (alength value)]
+      (loop [i 0]
+        (when (< i n)
+          (or (find-nth-host-child (aget value i) counter)
+              (recur (inc i))))))
+
+    (and (sequential? value) (not (string? value)))
+    (loop [s (seq value)]
+      (when s
+        (or (find-nth-host-child (first s) counter)
+            (recur (next s)))))
+
+    :else nil))
 
 (defn- nth-pending-child [node index]
   (when (and (integer? index) (not (neg? index)))
-    (first (drop index (filter pending-element? (lazy-flat-nodes (raw-children node)))))))
+    (find-nth-host-child (raw-children node) #js [index])))
 
-(defn- root-matches? [node {:keys [tag id classes]}]
-  (and (= (str/lower-case (str tag)) (str/lower-case (str (:tag node))))
-       (or (str/blank? id) (= id (get-in node [:attrs "id"])))
-       (or (str/blank? classes)
-           (= (set (remove str/blank? (str/split classes #"\s+")))
-              (set (remove str/blank?
-                           (str/split (str (or (get-in node [:attrs "class"])
-                                               (get-in node [:attrs "className"])
-                                               "")) #"\s+")))))))
+(defn- pending-root-matches? [^PendingElement node {:keys [tag id classes]}]
+  (let [form (.-form node)]
+    (if (= :react (.-source node))
+      (let [props (gobj/get form "props")
+            node-tag (gobj/get form "type")
+            node-id (when props (gobj/get props "id"))
+            node-class (when props (or (gobj/get props "class") (gobj/get props "className") ""))]
+        (and (= (str/lower-case (str tag)) (str/lower-case (str node-tag)))
+             (or (str/blank? id) (= id node-id))
+             (or (str/blank? classes)
+                 (= (set (remove str/blank? (str/split classes #"\s+")))
+                    (set (remove str/blank? (str/split (str node-class) #"\s+")))))))
+      (let [descriptor (hiccup-tag (first form))
+            second-value (second form)
+            attributes (when (map? second-value) second-value)
+            node-id (or (when attributes (or (:id attributes) (get attributes "id")))
+                        (:id descriptor))
+            node-class (or (when attributes
+                             (or (:class attributes) (:className attributes)
+                                 (get attributes "class") (get attributes "className")))
+                           (when (seq (:classes descriptor))
+                             (str/join " " (:classes descriptor)))
+                           "")]
+        (and (= (str/lower-case (str tag)) (str/lower-case (str (:tag descriptor))))
+             (or (str/blank? id) (= id (if (keyword? node-id) (name node-id) (str node-id))))
+             (or (str/blank? classes)
+                 (= (set (remove str/blank? (str/split classes #"\s+")))
+                    (set (remove str/blank? (str/split (str (if (coll? node-class)
+                                                              (str/join " " (remove nil? node-class))
+                                                              node-class))
+                                                       #"\s+"))))))))))
 
 (defn- selected-branch [render-value route]
-  (let [roots (filterv pending-element? (flat-nodes render-value))
-        matches (filterv #(root-matches? (shallow-element %) (:root route)) roots)
-        root (cond
-               (= 1 (count matches)) (first matches)
-               :else nil)]
+  (let [root
+        ;; Fast path: single Hiccup host vector or single React host element.
+        (cond
+          (and (vector? render-value)
+               (let [head (nth render-value 0 nil)]
+                 (and (or (keyword? head) (string? head))
+                      (not= :<> head) (not= :> head) (not= :f> head) (not= :r> head))))
+          (let [node (PendingElement. :hiccup render-value)]
+            (when (pending-root-matches? node (:root route)) node))
+
+          (and (react-element? render-value) (string? (gobj/get render-value "type")))
+          (let [node (PendingElement. :react render-value)]
+            (when (pending-root-matches? node (:root route)) node))
+
+          :else
+          (let [roots (filterv pending-element? (flat-nodes render-value))
+                matches (filterv #(pending-root-matches? % (:root route)) roots)]
+            (when (= 1 (count matches)) (first matches))))]
     (some-> (reduce (fn [node index]
                       (when node (nth-pending-child node index)))
                     root (:indices route))
@@ -385,13 +497,20 @@
   "Collections found in app-db along candidate paths, by identity -> path."
   [app-db paths]
   (let [index (js/Map.)]
-    (doseq [path paths
-            depth (range (inc (count path)))
-            :let [prefix (subvec (vec path) 0 depth)]
-            :when (not-any? #(= tracker-wildcard %) prefix)
-            :let [value (get-in app-db prefix)]
-            :when (and (reference-value? value) (not (.has index value)))]
-      (.set index value prefix))
+    (when (reference-value? app-db)
+      (.set index app-db []))
+    (doseq [path paths]
+      (let [vpath (vec path)
+            n (count vpath)]
+        (loop [i 0 cur app-db]
+          (when (and (< i n) (reference-value? cur))
+            (let [seg (nth vpath i)]
+              (when-not (= tracker-wildcard seg)
+                (let [next-val (get cur seg)]
+                  (when (reference-value? next-val)
+                    (when-not (.has index next-val)
+                      (.set index next-val (subvec vpath 0 (inc i))))
+                    (recur (inc i) next-val)))))))))
     index))
 
 (defn- track-value
@@ -545,13 +664,18 @@
                         (= value (get baseline-values query))))
                  (:values replayed)))))
 
-(defn- counterfactual-result [{:keys [replay baseline-replay prop-sources oracle]} counterfactual-db]
+(defn- counterfactual-result
+  [{:keys [replay replay-with-paths baseline-replay prop-sources oracle]} counterfactual-db perturbed-paths]
   (try
-    (let [replayed (replay counterfactual-db)]
+    (let [replayed (if (and replay-with-paths perturbed-paths)
+                     (replay-with-paths counterfactual-db perturbed-paths)
+                     (replay counterfactual-db))]
       (cond
         (not (:complete? replayed))
         {:error (or (:reason replayed) "Subscription replay was incomplete.")}
-        (unchanged-replay? baseline-replay replayed)
+        (or (:unchanged? replayed)
+            (and (not (contains? replayed :unchanged?))
+                 (unchanged-replay? baseline-replay replayed)))
         {:changed? false}
         :else
         (with-counterfactual-state
@@ -562,12 +686,110 @@
     (catch :default error
       {:error (or (ex-message error) (str error))})))
 
+(def ^:private max-batch-size 64)
+
+(defn- path-disjoint?
+  "True when neither path is a prefix of the other."
+  [a b]
+  (let [n (min (count a) (count b))]
+    (loop [i 0]
+      (if (< i n)
+        (if (= (nth a i) (nth b i))
+          (recur (inc i))
+          true)
+        false))))
+
+(defn- path-spec
+  "Inspect `path` in `app-db` and return {:path :variants} when replaceable, or
+  {:reason ...} when not."
+  [app-db path]
+  (if (empty? path)
+    {:path path :root? true :variants (vec (value-variants app-db))}
+    (loop [cursor app-db
+           remaining path]
+      (if (= 1 (count remaining))
+        (let [key (first remaining)]
+          (if (set? cursor)
+            {:path path :set? true :variants [nil]}
+            (let [present? (cond
+                             (map? cursor) (contains? cursor key)
+                             (vector? cursor) (and (integer? key) (<= 0 key) (< key (count cursor)))
+                             :else false)
+                  current (when present? (get cursor key))
+                  variants (vec (if present? (value-variants current) (scalar-variants nil)))]
+              (if (empty? variants)
+                {:reason "No safe counterfactual value exists for this path."}
+                (let [check (replace-child cursor key (first variants))]
+                  (if (:ok? check)
+                    {:path path :variants variants}
+                    {:reason (:reason check)}))))))
+        (let [key (first remaining)
+              child (cond
+                      (map? cursor) (when (contains? cursor key) (get cursor key))
+                      (vector? cursor) (when (and (integer? key) (<= 0 key) (< key (count cursor)))
+                                         (get cursor key))
+                      :else nil)]
+          (if (nil? child)
+            {:reason "The candidate path has no replaceable parent in the current app-db."}
+            (recur child (rest remaining))))))))
+
+(defn- apply-path-variant [app-db path variant]
+  (if (empty? path)
+    variant
+    (loop [cursor app-db
+           remaining path
+           frames []]
+      (if (= 1 (count remaining))
+        (let [res (replace-child cursor (first remaining) variant)]
+          (when (:ok? res)
+            (rebuild-path (:value res) frames)))
+        (let [key (first remaining)
+              child (get cursor key)]
+          (recur child (rest remaining) (conj frames [cursor key])))))))
+
+(defn- batch-databases
+  "Build a lazy sequence of counterfactual app-dbs that perturb every path in
+  `specs` simultaneously (one variant index per DB)."
+  [app-db specs]
+  (let [max-variants (reduce max 0 (map #(count (:variants %)) specs))]
+    (map (fn [vi]
+           (reduce (fn [db {:keys [path variants]}]
+                     (let [v (nth variants (mod vi (count variants)))]
+                       (apply-path-variant db path v)))
+                   app-db specs))
+         (range max-variants))))
+
+(defn- select-disjoint-batch
+  "Take up to `limit` paths from `paths` starting at `index` that can be
+  perturbed simultaneously without overlapping. Returns {:specs [...] :next-index i}
+  when at least 2 disjoint replaceable paths are found, or nil to fall back to
+  single-path classification."
+  [app-db paths index limit]
+  (when (and (> limit 1) (< (inc index) (count paths)))
+    (loop [i index
+           specs []]
+      (if (or (>= (count specs) limit) (>= i (count paths)))
+        (when (> (count specs) 1)
+          {:specs specs :next-index i})
+        (let [p (nth paths i)]
+          (if (or (empty? p)
+                  (not-every? #(path-disjoint? (:path %) p) specs))
+            (when (> (count specs) 1)
+              {:specs specs :next-index i})
+            (let [spec (path-spec app-db p)]
+              (if (:reason spec)
+                (when (> (count specs) 1)
+                  {:specs specs :next-index i})
+                (recur (inc i) (conj specs spec))))))))))
+
 (defn classifier
   "Incremental counterfactual classification of candidate app-db paths. Each
   `classify-step!` evaluates at most one counterfactual, so callers can spread
   the work over many event-loop turns. Live state is fully restored after every
-  step."
-  [{:keys [app-db paths replay prop-sources oracle root-reaction]}]
+  step. Uses adaptive group testing: consecutive rejections double the batch
+  size (up to 64) to reject sparse irrelevant paths in O(K log N) replays while
+  keeping dense workloads at batch size 1."
+  [{:keys [app-db paths replay replay-with-paths prop-sources oracle root-reaction]}]
   (let [setup (delay
                 (let [oracle-error (:error oracle)
                       live-root (try @root-reaction (catch :default error error))
@@ -587,35 +809,104 @@
     {:app-db app-db
      :paths (vec paths)
      :replay replay
+     :replay-with-paths replay-with-paths
      :prop-sources prop-sources
      :oracle oracle
      :setup setup
-     ;; {:index next-path :current {:path :remaining :successful :failure}
+     ;; {:index next-path
+     ;;  :pending-batches stack of split batches [specs ...] from bisection
+     ;;  :batch-size current adaptive batch size (1..max-batch-size)
+     ;;  :current {:path :remaining :successful :failure}
+     ;;         or {:batch? true :specs :paths :remaining :successful}
      ;;  :results {path classification}}
-     :progress (atom {:index 0 :current nil :results {}})}))
+     :progress (atom {:index 0 :pending-batches [] :batch-size 1 :current nil :results {}})}))
 
 (defn classifier-done? [{:keys [paths progress]}]
-  (let [{:keys [index current]} @progress]
-    (and (nil? current) (>= index (count paths)))))
+  (let [{:keys [index pending-batches current]} @progress]
+    (and (nil? current) (empty? pending-batches) (>= index (count paths)))))
 
 (defn classifier-results [{:keys [progress]}]
   (:results @progress))
 
 (defn- finish-path [progress path classification]
-  (swap! progress #(-> % (assoc :current nil) (assoc-in [:results path] classification))))
+  (swap! progress
+         (fn [state]
+           (let [next-batch (case (:status classification)
+                              :rejected (min max-batch-size (* 2 (:batch-size state)))
+                              1)]
+             (-> state
+                 (assoc :current nil :batch-size next-batch)
+                 (assoc-in [:results path] classification))))))
+
+(defn- finish-batch-rejected [progress batch-paths]
+  (swap! progress
+         (fn [state]
+           (let [results (reduce (fn [r p] (assoc r p {:status :rejected}))
+                                 (:results state) batch-paths)]
+             (assoc state
+                    :current nil
+                    :batch-size (min max-batch-size (* 2 (:batch-size state)))
+                    :results results)))))
+
+(defn- bisect-batch! [progress specs]
+  (let [mid (quot (count specs) 2)
+        left (subvec specs 0 mid)
+        right (subvec specs mid)]
+    (swap! progress
+           (fn [state]
+             (-> state
+                 (assoc :current nil
+                        :batch-size (max 1 (quot (:batch-size state) 2)))
+                 ;; Push right first so left is processed first (preserves path order).
+                 (update :pending-batches conj right left))))))
+
+(defn- start-single-path! [progress app-db path]
+  (let [{databases :values reason :reason} (perturbations app-db path)]
+    (if (empty? databases)
+      (finish-path progress path {:status :inconclusive :reason reason})
+      (swap! progress assoc :current {:path path :remaining (seq databases)
+                                      :successful 0 :failure nil}))))
+
+(defn- start-batch! [progress app-db specs]
+  (if (= 1 (count specs))
+    (start-single-path! progress app-db (:path (first specs)))
+    (swap! progress assoc :current {:batch? true
+                                    :specs specs
+                                    :paths (mapv :path specs)
+                                    :remaining (seq (batch-databases app-db specs))
+                                    :successful 0})))
 
 (defn classify-step!
   "Advance the classifier by one unit of work. Returns true while work remains."
   [{:keys [app-db paths progress setup] :as classifier}]
-  (let [{:keys [index current]} @progress]
+  (let [{:keys [index pending-batches batch-size current]} @progress]
     (cond
+      ;; Active batch counterfactual.
+      (and current (:batch? current))
+      (let [{:keys [specs remaining successful] batch-paths :paths} current]
+        (if (seq remaining)
+          (let [result (counterfactual-result
+                         (assoc classifier :baseline-replay (:baseline-replay @setup))
+                         (first remaining)
+                         batch-paths)]
+            (if (or (:changed? result) (:error result))
+              (bisect-batch! progress specs)
+              (swap! progress assoc :current
+                     (assoc current :remaining (next remaining)
+                            :successful (inc successful)))))
+          (if (pos? successful)
+            (finish-batch-rejected progress batch-paths)
+            (bisect-batch! progress specs))))
+
+      ;; Active single-path counterfactual.
       current
       (let [{:keys [path remaining successful failure]} current]
         ;; Counterfactual databases can be falsey (`false`, `nil`).
         (if (seq remaining)
           (let [result (counterfactual-result
                          (assoc classifier :baseline-replay (:baseline-replay @setup))
-                         (first remaining))]
+                         (first remaining)
+                         [path])]
             (cond
               (:changed? result) (finish-path progress path {:status :confirmed})
               (:error result) (swap! progress assoc :current
@@ -631,16 +922,25 @@
                          :else {:status :inconclusive
                                 :reason "No counterfactual render completed."}))))
 
+      ;; Pop a bisected sub-batch if any remain.
+      (seq pending-batches)
+      (let [specs (peek pending-batches)]
+        (swap! progress update :pending-batches pop)
+        (start-batch! progress app-db specs))
+
+      ;; Pull next path (or disjoint batch) from `paths`.
       (< index (count paths))
-      (let [path (nth paths index)]
-        (swap! progress assoc :index (inc index))
-        (if-let [setup-error (:error @setup)]
-          (finish-path progress path {:status :inconclusive :reason setup-error})
-          (let [{databases :values reason :reason} (perturbations app-db path)]
-            (if (empty? databases)
-              (finish-path progress path {:status :inconclusive :reason reason})
-              (swap! progress assoc :current {:path path :remaining (seq databases)
-                                              :successful 0 :failure nil}))))))
+      (if-let [setup-error (:error @setup)]
+        (let [path (nth paths index)]
+          (swap! progress assoc :index (inc index))
+          (finish-path progress path {:status :inconclusive :reason setup-error}))
+        (if-let [{:keys [specs next-index]} (select-disjoint-batch app-db paths index batch-size)]
+          (do
+            (swap! progress assoc :index next-index)
+            (start-batch! progress app-db specs))
+          (let [path (nth paths index)]
+            (swap! progress assoc :index (inc index))
+            (start-single-path! progress app-db path)))))
     (not (classifier-done? classifier))))
 
 (defn classify-paths
