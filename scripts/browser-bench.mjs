@@ -58,7 +58,7 @@ try {
     const before = logs.length; const t0 = Date.now();
     await evaluate(`(()=>{const el=document.querySelector('${selector}'); el.scrollIntoView({block:'center'}); const r=el.getBoundingClientRect();
       document.elementFromPoint(r.left+3,r.top+3).dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,clientX:r.left+3,clientY:r.top+3}));})()`);
-    for (let u = 0; u < parents; u++) { await sleep(300); await evaluate(`${root}.querySelector('button[title="Select parent element"]').click()`); }
+    for (let u = 0; u < parents; u++) { await sleep(300); await evaluate(`${root}.querySelector('button[data-direction="parent"]').click()`); }
     let status = '', first = null;
     for (let i = 0; i < 8000; i++) {
       await sleep(25);

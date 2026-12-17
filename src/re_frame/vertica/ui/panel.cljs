@@ -41,7 +41,21 @@
       :expand-app-db-path (apply bridge/expand-app-db-path arguments)
       (throw (js/Error. (str "Unknown panel bridge method: " (name method)))))))
 
-(defn- token-hiccup [source]
+(defn- assoc-changed!
+  "Polling refreshes the same values every few hundred milliseconds. Swapping
+  in an equal-but-new value would re-render the panel, so skip no-op updates."
+  [state k value]
+  (when (not= (get @state k) value)
+    (swap! state assoc k value)))
+
+;; Fine-grained reads. Rows dereference only the slice they render through
+;; r/track, so unrelated state changes (polling, other rows expanding) do not
+;; re-render and re-tokenize the whole tree.
+(defn- state-value [state k] (get @state k))
+(defn- state-in [state path] (get-in @state path))
+(defn- state-member? [state k member] (contains? (get @state k) member))
+
+(defn- token-hiccup* [source]
   (map-indexed
     (fn [index {:keys [text type depth]}]
       (if (= :plain type)
@@ -53,6 +67,41 @@
                           (keyword (str "bracket-" (mod depth 6))))]}
          text]))
     (tokenizer/edn-tokens source)))
+
+(defonce ^:private token-cache (js/Map.))
+(def ^:private token-cache-limit 5000)
+
+(defn- token-hiccup
+  "Tokenized Hiccup per source string. Values repeat across renders and live
+  updates, so tokenizing once is enough."
+  [source]
+  (or (.get token-cache source)
+      (let [hiccup (vec (token-hiccup* source))]
+        ;; Large deferred values are rendered once; do not pin them in memory.
+        (when (< (count source) token-threshold)
+          (when (>= (.-size token-cache) token-cache-limit) (.clear token-cache))
+          (.set token-cache source hiccup))
+        hiccup)))
+
+(defn- split-qualified-name
+  "Split `a.b/c` into [\"a.b/\" \"c\"] for display; names are never shortened,
+  only the namespace is visually de-emphasized."
+  [label]
+  (let [label (str label)
+        slash (str/last-index-of label "/")]
+    (if (and slash (pos? slash) (< slash (dec (count label)))
+             (not (re-find #"[\s\[\]{}()\"]" label)))
+      [(subs label 0 (inc slash)) (subs label (inc slash))]
+      [nil label])))
+
+(defn- qualified-name [label]
+  (let [[ns-part name-part] (split-qualified-name label)]
+    [:span.qualified-name
+     (when ns-part [:span.qualified-ns ns-part])
+     [:span.qualified-local name-part]]))
+
+(defn- local-name [label]
+  (second (split-qualified-name label)))
 
 (defn- deferred-edn-code [{:keys [inspected-window class-name source attrs]}]
   (r/with-let [tokens (r/atom nil)
@@ -81,11 +130,47 @@
   (not= "false" (when storage (.getItem storage component-boxes-setting))))
 
 (defn- update-component-boxes-button! [{:keys [state]} enabled?]
-  (swap! state assoc :component-highlights? (boolean enabled?)))
+  (assoc-changed! state :component-highlights? (boolean enabled?)))
 
 (defn- show-error! [{:keys [state]} error]
-  (swap! state assoc :status-message
-         (or (.-message error) (ex-message error) (str error))))
+  (swap! state assoc
+         :status-kind :error
+         :status-message (or (.-message error) (ex-message error) (str error))))
+
+(defn- set-status-message! [{:keys [state]} kind message]
+  (swap! state assoc :status-kind kind :status-message message))
+
+(defn- copy-with-selection!
+  "Fallback for insecure (non-localhost http) origins without navigator.clipboard."
+  [document text]
+  (let [area (.createElement document "textarea")]
+    (set! (.-value area) text)
+    (.setAttribute area "readonly" "")
+    (set! (.. area -style -cssText) "position:fixed;top:0;left:0;opacity:0")
+    (.append (.-body document) area)
+    (try
+      (.select area)
+      (when-not (.execCommand document "copy")
+        (throw (js/Error. "copy command rejected")))
+      (finally (.remove area)))))
+
+(defn- copy-text! [{:keys [inspected-window inspected-document] :as context} text message]
+  (-> (js/Promise.resolve nil)
+      (.then #(.writeText (.. inspected-window -navigator -clipboard) text))
+      (.catch #(copy-with-selection! inspected-document text))
+      (.then #(set-status-message! context :ok message))
+      (.catch #(show-error! context (js/Error. (str "Clipboard unavailable: " text))))))
+
+(defn- pluralize [n singular plural]
+  (str n " " (if (= 1 n) singular plural)))
+
+(defn- selection-summary [sections]
+  (let [counts (into {} (map (juxt :kind (comp count :nodes))) sections)]
+    (str/join " · "
+              [(pluralize (get counts :app-db-path 0) "path" "paths")
+               (pluralize (get counts :subscription 0) "subscription" "subscriptions")
+               (pluralize (get counts :prop 0) "prop" "props")
+               (pluralize (get counts :component 0) "component" "components")])))
 
 (defn- source-basename [url]
   (let [path (first (str/split (str (or url "")) #"[?#]"))
@@ -249,7 +334,8 @@
 (defn- component-badges
   ([context components] (component-badges context components false))
   ([{:keys [state]} components compact?]
-   (let [leaves (cached-leaf-most-components components (get-in @state [:graph :edges]))]
+   (let [leaves (cached-leaf-most-components components
+                                             @(r/track state-in state [:graph :edges]))]
      (when (seq leaves)
        (into
          [:span {:class [:component-badges
@@ -266,8 +352,10 @@
            (map (fn [component]
                   ^{:key (:id component)}
                   [:span {:class :component-badge
-                          :title (str "Reagent component: " (:label component))}
-                   (or (:label component) "Anonymous component")])
+                          :title (str "Leaf Reagent component: " (:label component))}
+                   (if (:label component)
+                     (qualified-name (:label component))
+                     "Anonymous component")])
                 leaves)))))))
 
 (defn- association-index
@@ -295,6 +383,12 @@
        (sort layout/compare-nodes)
        vec))
 
+(defn- db-components [state association-path]
+  (components-for-db-node {:state state} {:association-path association-path}))
+
+(defn- tracked-db-components [{:keys [state]} node]
+  @(r/track db-components state (:association-path node)))
+
 (declare render! db-node-view)
 
 (defn- toggle-full-value! [{:keys [state] :as context} node showing?]
@@ -313,10 +407,15 @@
           (finally (swap! state update :loading-values disj (:id node))))))))
 
 (defn- node-view [{:keys [state] :as context} node section]
-  (let [collapsed? (contains? (:collapsed-nodes @state) (:id node))
-        expanded (get (:expanded-values @state) (:id node))
+  (let [has-value? (boolean (:value section))
+        collapsed? (and has-value?
+                        @(r/track state-member? state :collapsed-nodes (:id node)))
+        expanded @(r/track state-in state [:expanded-values (:id node)])
         showing? (= (:token expanded) (:token node))
-        loading? (contains? (:loading-values @state) (:id node))
+        loading? @(r/track state-member? state :loading-values (:id node))
+        identity-label (if (= :component (:kind node))
+                         (qualified-name (:label node))
+                         (edn-code context :node-identity (:label node)))
         value-title (if showing?
                       "Double-click to show the preview"
                       "Double-click to show the complete value")]
@@ -324,9 +423,6 @@
                        (:kind node)
                        (when (false? (:complete? node)) :partial)
                        (when collapsed? :collapsed)]
-               :title (when (false? (:complete? node))
-                        (or (:reason node)
-                            "App-db provenance is incomplete for this subscription."))
                :data-node-id (:id node)
                :style {"--depth" (str (min (or (:depth node) 0) 8))}}
      [:div.node-content
@@ -334,10 +430,18 @@
         [:div.identity-cell
          [:div.tree-indent
           [:span.kind-dot]
-          (edn-code context :node-identity (:label node))]]
+          (if (= :component (:kind node))
+            [:span.node-identity {:title (:label node)} identity-label]
+            identity-label)
+          (when (false? (:complete? node))
+            [:span.partial-mark
+             {:title (or (:reason node)
+                         "App-db provenance is incomplete for this subscription.")}
+             "partial"])]]
         (when (contains? #{:subscription :prop} (:kind node))
           (when-let [badges (component-badges
-                              context (get (:component-associations @state) (:id node)))]
+                              context
+                              @(r/track state-in state [:component-associations (:id node)]))]
             [(update-in badges [1 :class] conj :subscription-component-badges)])))
       (when (:value section)
         [:div {:class [:value-cell
@@ -369,15 +473,17 @@
                                  (.stopPropagation event)
                                  (toggle-full-value! context node showing?))}
             (if showing? "Show less" "… Show all")])])]
-     [:button {:type :button
-               :class :row-toggle
-               :title (if collapsed? "Expand row" "Collapse row")
-               :aria-label (if collapsed? "Expand row" "Collapse row")
-               :on-click (fn [event]
-                           (.stopPropagation event)
-                           (swap! state update :collapsed-nodes
-                                  toggle-set-member (:id node)))}
-      (if collapsed? "+" "−")]]))
+     (when has-value?
+       [:button {:type :button
+                 :class :row-toggle
+                 :title (if collapsed? "Show value" "Hide value")
+                 :aria-label (if collapsed? "Show value" "Hide value")
+                 :aria-expanded (not collapsed?)
+                 :on-click (fn [event]
+                             (.stopPropagation event)
+                             (swap! state update :collapsed-nodes
+                                    toggle-set-member (:id node)))}
+        (if collapsed? "+" "−")])]))
 
 (defn- db-node-state [node]
   (cond
@@ -389,10 +495,11 @@
 (defn- db-collection? [node]
   (contains? #{:map :vector :set} (:kind node)))
 
-(defn- db-node-collapsed? [state node path]
-  (or (contains? (:collapsed-db-paths state) path)
-      (and (layout/db-collection-starts-collapsed? node)
-           (not (contains? (:expanded-default-db-paths state) path)))))
+(defn- db-path-collapsed? [state default-collapsed? path]
+  (let [current @state]
+    (or (contains? (:collapsed-db-paths current) path)
+        (and default-collapsed?
+             (not (contains? (:expanded-default-db-paths current) path))))))
 
 (defn- reset-app-db-view-state! [state]
   (swap! state assoc
@@ -450,9 +557,9 @@
 (defn- compact-db-vector-entry [{:keys [state] :as context} node key-label]
   (let [path (or (:path-label node) "[]")
         path-title (str "app-db " path)
-        full-value (get (:expanded-db-values @state) path)
+        full-value @(r/track state-in state [:expanded-db-values path])
         showing? (some? full-value)
-        loading? (contains? (:loading-db-paths @state) path)]
+        loading? @(r/track state-member? state :loading-db-paths path)]
     (into
       [:div {:class [:db-vector-entry (db-node-state node)]
              :title path-title}
@@ -475,7 +582,7 @@
                    :on-click #(toggle-full-db-value! context path showing?)}
           (if showing? "Less" "All")])]
       (when-let [badges (component-badges
-                          context (components-for-db-node context node) true)]
+                          context (tracked-db-components context node) true)]
         [badges]))))
 
 (defn- db-node-children [context node depth]
@@ -504,11 +611,12 @@
   ([{:keys [state] :as context} node key-label depth]
    (let [path (or (:path-label node) "[]")
          collection? (db-collection? node)
-         collapsed? (and collection? (db-node-collapsed? @state node path))
          default-collapsed? (and collection? (layout/db-collection-starts-collapsed? node))
-         full-value (get (:expanded-db-values @state) path)
+         collapsed? (and collection?
+                         @(r/track db-path-collapsed? state default-collapsed? path))
+         full-value @(r/track state-in state [:expanded-db-values path])
          showing? (some? full-value)
-         loading? (contains? (:loading-db-paths @state) path)
+         loading? @(r/track state-member? state :loading-db-paths path)
          toggle-title (str (if collapsed? "Expand " "Collapse ") path)
          line
          (if (= :ellipsis (:kind node))
@@ -567,9 +675,16 @@
                           :on-click #(toggle-db-node! context path true)}
                  (if default-collapsed?
                    (str "… " (:child-count node) " involved")
-                   "…")])]
+                   "…")])
+              (when (and (some? key-label) (not= "[]" path))
+                [:button {:type :button
+                          :class :db-copy-path
+                          :title (str "Copy path " path)
+                          :aria-label (str "Copy app-db path " path)
+                          :on-click #(copy-text! context path (str "Copied " path))}
+                 "copy path"])]
              (when-let [badges (component-badges
-                                 context (components-for-db-node context node))]
+                                 context (tracked-db-components context node))]
                [badges])))]
      (cond-> [:div {:class [:db-tree-node
                             (db-node-state node)
@@ -582,37 +697,63 @@
               [:span.db-tree-toggle-spacer]
               (render-db-value context (:close node) path :collection-value)])))))
 
-(defn- app-db-section [context section app-db-tree analysis]
-  [:section {:class [:graph-section (:kind section) :db-tree-section]}
-   [:header.section-header
-    [:h2.section-title
-     (:title section)
-     [:span.section-count (count (:nodes section))]
-     (when (:running? analysis)
-       [:span.section-progress
-        {:title "Candidate app-db paths are verified in the background; confirmed paths appear as they are found."}
-        (str "verifying " (:done analysis) "/" (:total analysis))])]]
-   (when (and (seq (:nodes section)) app-db-tree)
-     [:div.db-tree [db-node-view context app-db-tree]])])
+(defn- section-header [{:keys [state]} section collapsed? extra]
+  (let [kind (:kind section)
+        empty? (empty? (:nodes section))
+        title (str (if collapsed? "Expand " "Collapse ") (:title section))]
+    [:header.section-header
+     [:h2.section-heading
+      [:button {:type :button
+                :class :section-toggle
+                :disabled empty?
+                :aria-expanded (and (not empty?) (not collapsed?))
+                :title (if empty? (:hint section) title)
+                :on-click #(swap! state update :collapsed-sections toggle-set-member kind)}
+       [:span.section-chevron (cond empty? "·" collapsed? "▸" :else "▾")]
+       [:span.section-title (:title section)]
+       [:span.section-count (count (:nodes section))]
+       [:span.section-hint (if empty? (:empty section) (:hint section))]]]
+     extra]))
+
+(defn- section-classes [section collapsed? & more]
+  (class-list :graph-section (:kind section)
+              (when (empty? (:nodes section)) :empty-section)
+              (when collapsed? :collapsed-section)
+              more))
+
+(defn- app-db-section [{:keys [state] :as context} section app-db-tree analysis]
+  (let [collapsed? @(r/track state-member? state :collapsed-sections (:kind section))
+        running? (:running? analysis)
+        total (max 1 (or (:total analysis) 0))
+        done (or (:done analysis) 0)]
+    [:section {:id (str "section-" (name (:kind section)))
+               :class (section-classes section collapsed? :db-tree-section
+                                       (when running? :verifying))}
+     [section-header context section collapsed?
+      (when running?
+        [:span.section-progress
+         {:title "Candidate app-db paths are verified in the background; confirmed paths appear as they are found."}
+         [:span.progress-track
+          [:span.progress-fill {:style {:width (str (* 100 (/ done total)) "%")}}]]
+         (str "verifying " done "/" (:total analysis))])]
+     (when (and (not collapsed?) (seq (:nodes section)) app-db-tree)
+       [:div.db-tree [db-node-view context app-db-tree]])]))
 
 (defn- section-view [{:keys [state] :as context} section graph]
   (if (= :app-db-path (:kind section))
     [app-db-section context section (:app-db-tree graph) (:analysis graph)]
     (let [collapsed-levels (when (:levels section)
-                             (:collapsed-subscription-levels @state))]
-      [:section {:class [:graph-section
-                         (:kind section)
-                         (if (:value section) :has-values :single-column)]}
-       [:header.section-header
-        [:h2.section-title
-         (:title section)
-         [:span.section-count (count (:nodes section))]]]
-       (when (seq (:nodes section))
+                             @(r/track state-value state :collapsed-subscription-levels))
+          collapsed? @(r/track state-member? state :collapsed-sections (:kind section))]
+      [:section {:id (str "section-" (name (:kind section)))
+                 :class (section-classes section collapsed?
+                                         (if (:value section) :has-values :single-column))}
+       [section-header context section collapsed? nil]
+       (when (and (not collapsed?) (seq (:nodes section)) (:value section))
          [:div.column-headings
           [:span.identity-heading (:identity section)]
-          (when (:value section)
-            [:span.value-heading (:value section)])])
-       (when (seq (:nodes section))
+          [:span.value-heading (:value section)]])
+       (when (and (not collapsed?) (seq (:nodes section)))
          (if (:levels section)
            (into
              [:<>]
@@ -630,7 +771,12 @@
                                                 toggle-set-member level)}
                      [:span.level-chevron (if collapsed? "▸" "▾")]
                      [:span.level-title (str "LEVEL " level)]
-                     [:span.level-count (count nodes)]]
+                     [:span.level-count (count nodes)]
+                     [:span.level-caption
+                      (if (zero? level) "read by the component" "input subscriptions")]
+                     (when collapsed?
+                       [:span.level-preview
+                        (str/join "  " (map :label nodes))])]
                     (when-not collapsed?
                       (into [:div.section-rows]
                             (map (fn [node]
@@ -663,7 +809,7 @@
     (swap! state assoc :known-subscription-levels levels)))
 
 (defn- update-navigation! [{:keys [state]} navigation]
-  (swap! state assoc :navigation (or navigation {})))
+  (assoc-changed! state :navigation (or navigation {})))
 
 (defn- render!
   ([context graph] (render! context graph {}))
@@ -707,14 +853,18 @@
               (let [by-id (into {} (map (juxt :id identity)) nodes)]
                 (into {} (filter (fn [[id cached]]
                                    (= (:token cached) (:token (get by-id id))))) expanded))))
-     (let [warnings (:warnings next-graph)
+     (let [;; Without a selection, "no fiber"-style warnings describe the
+           ;; absent element rather than a problem.
+           warnings (when has-selection? (:warnings next-graph))
            {:keys [running? done total]} (:analysis next-graph)]
-       (swap! state assoc :status-message
+       (swap! state assoc
+              :status-kind (cond (seq warnings) :warn running? :busy :else :ok)
+              :status-message
               (cond
+                (not has-selection?) "Connected · choose an element to inspect"
                 (seq warnings) (str/join " · " (map :message warnings))
-                running? (str "Verifying app-db paths " done "/" total " · "
-                              (count nodes) " nodes")
-                :else (str "Connected · " (count nodes) " nodes"))))
+                running? (str "Verifying app-db paths " done "/" total)
+                :else (str "Connected · " (selection-summary sections)))))
      (when (and (not preserve-scroll?)
                 canvas-element
                 (not= selected (:last-selection @state)))
@@ -751,6 +901,7 @@
          (swap! state assoc :snapshot-running? true)
          (swap! state assoc
                 :snapshot-running? true
+                :status-kind :busy
                 :status-message "Analyzing selected element…"
                 :empty-message "Analyzing selected element…"))
        (js/Promise.
@@ -796,7 +947,8 @@
       (update-source-button! context nil))
     (when-not (:graph @state)
       (swap! state assoc :has-selection? false :empty-message select-element-message)))
-  (when (seq message) (swap! state assoc :status-message message))
+  (when (seq message)
+    (swap! state assoc :status-kind (if ready? :warn :error) :status-message message))
   (update-navigation! context (get-in @state [:graph :navigation])))
 
 (defn- navigate-selected! [{:keys [state] :as context} direction]
@@ -837,6 +989,7 @@
   (when-not (:refresh-running? @state)
     (swap! state assoc
            :refresh-running? true
+           :status-kind :busy
            :status-message "Refreshing provenance and source maps…")
     (-> (load-source-resources! context)
         (.then (fn [_]
@@ -861,7 +1014,8 @@
         (if-not status
           (update-bridge-state! context false (protocol/compatibility-message nil))
           (do
-            (swap! state assoc :picker-active? (boolean (:picker-active status)))
+            (assoc-changed! state :picker-active? (boolean (:picker-active status)))
+            (assoc-changed! state :hover-label (when (:picker-active status) (:selection status)))
             (on-picking-change (boolean (:picker-active status)))
             (update-component-boxes-button!
               context (boolean (:component-highlights status)))
@@ -910,7 +1064,7 @@
   (swap! state assoc :floating? (boolean floating?)))
 
 (defn set-status! [{:keys [state]} message]
-  (swap! state assoc :status-message message))
+  (swap! state assoc :status-kind :warn :status-message message))
 
 (defn- open-selected-source! [{:keys [state open-source] :as context}]
   (when-let [location (:selected-source-location @state)]
@@ -944,29 +1098,202 @@
     (catch :default error (show-error! context error))))
 
 (def ^:private navigation-controls
-  [[:parent "↑" "Select parent element"]
-   [:child "↓" "Select first child element"]
-   [:previous "←" "Select previous sibling"]
-   [:next "→" "Select next sibling"]])
+  [[:parent "↑" "Select parent element" "Alt+ArrowUp"]
+   [:child "↓" "Select first child element" "Alt+ArrowDown"]
+   [:previous "←" "Select previous sibling" "Alt+ArrowLeft"]
+   [:next "→" "Select next sibling" "Alt+ArrowRight"]])
+
+(def ^:private navigation-keys
+  {"ArrowUp" :parent "ArrowDown" :child "ArrowLeft" :previous "ArrowRight" :next})
+
+(defn- reveal-section! [{:keys [state canvas]} kind]
+  (swap! state update :collapsed-sections disj kind)
+  (r/after-render
+    #(when-let [section (some-> @canvas (.querySelector (str "#section-" (name kind))))]
+       (.scrollIntoView section #js {:block "start" :behavior "smooth"}))))
+
+(defn- editable-target? [event]
+  (let [target (.-target event)
+        tag (some-> target .-tagName str/lower-case)]
+    (or (contains? #{"input" "textarea" "select"} tag)
+        (some-> target .-isContentEditable))))
+
+(defn- panel-key-down! [{:keys [state] :as context} event]
+  (when-not (or (.-ctrlKey event) (.-metaKey event) (editable-target? event))
+    (let [key (.-key event)
+          {:keys [bridge-ready? picker-active? snapshot-running? navigation]} @state
+          action (cond
+                   (not bridge-ready?) nil
+                   (and (.-altKey event) (navigation-keys key))
+                   (let [direction (navigation-keys key)]
+                     (when (and (get navigation direction) (not snapshot-running?))
+                       #(navigate-selected! context direction)))
+                   (.-altKey event) nil
+                   (and (= "Escape" key) picker-active?) #(toggle-picker! context)
+                   (and (= "c" key) (not snapshot-running?)) #(toggle-picker! context)
+                   (= "r" key) #(refresh-inspector! context)
+                   (= "b" key) #(toggle-component-boxes! context))]
+      (when action
+        (.preventDefault event)
+        (.stopPropagation event)
+        (action)))))
+
+(defn- toolbar-button [attrs icon label]
+  [:button (merge {:type :button} attrs)
+   [:span.button-icon {:aria-hidden true} icon]
+   [:span.button-label label]])
+
+(defn- section-by-kind [sections kind]
+  (first (filter #(= kind (:kind %)) sections)))
+
+(defn- owner-breadcrumbs [components element-label]
+  (let [outer-first (vec (reverse components))
+        shown (if (> (count outer-first) 4)
+                (concat [(first outer-first) ::elided] (take-last 3 outer-first))
+                outer-first)]
+    (into [:nav.breadcrumbs {:aria-label "Render owners of the selected element"
+                             :title (str/join " › " (concat (map :label outer-first)
+                                                            [element-label]))}]
+          (concat
+            (map-indexed
+              (fn [index component]
+                ^{:key index}
+                [:span.crumb
+                 (if (= ::elided component)
+                   [:span.crumb-elided "…"]
+                   [:span.crumb-component {:title (:label component)}
+                    (or (local-name (:label component)) "anonymous")])
+                 [:span.crumb-separator {:aria-hidden true} "›"]])
+              shown)
+            [^{:key "element"} [:code.crumb-element element-label]]))))
+
+(defn- flow-strip [context sections graph]
+  (let [analysis (:analysis graph)
+        partial (count (filter #(false? (:complete? %))
+                               (:nodes (section-by-kind sections :subscription))))]
+    (into [:nav.flow-strip {:aria-label "Jump to a section"}]
+          (concat
+            (map-indexed
+              (fn [index kind]
+                (let [section (section-by-kind sections kind)
+                      n (count (:nodes section))
+                      verifying? (and (= :app-db-path kind) (:running? analysis))]
+                  ^{:key kind}
+                  [:<>
+                   (when (pos? index) [:span.flow-arrow {:aria-hidden true} "→"])
+                   [:button {:type :button
+                             :class [:flow-chip kind
+                                     (when (zero? n) :empty-chip)
+                                     (when verifying? :verifying)]
+                             :title (str (:title section) ": " n
+                                         (when verifying? " (verifying…)")
+                                         " · " (:hint section))
+                             :on-click #(reveal-section! context kind)}
+                    [:span.flow-chip-count n]
+                    [:span.flow-chip-label (:short section)]]]))
+              layout/section-order)
+            (when (pos? partial)
+              [^{:key "partial"}
+               [:button {:type :button
+                         :class :flow-warning
+                         :title "Some subscriptions have incomplete app-db provenance; see the marked rows."
+                         :on-click #(reveal-section! context :subscription)}
+                (str "⚠ " partial " partial")]])))))
+
+(defn- selection-bar [{:keys [state] :as context} sections graph]
+  (let [{:keys [selected-source-location]} @state
+        components (:nodes (section-by-kind sections :component))
+        element-label (or (get-in graph [:selection :label])
+                          (:label (first (:nodes (section-by-kind sections :element)))))
+        source-title (when selected-source-location
+                       (str "Open " (:component-name selected-source-location)
+                            " at " (:url selected-source-location)
+                            ":" (:line selected-source-location)
+                            ":" (:column selected-source-location)))]
+    [:div#selection-bar
+     [:div.selection-line
+      [owner-breadcrumbs components element-label]
+      [:button#open-source
+       {:type :button
+        :hidden (nil? selected-source-location)
+        :title source-title
+        :aria-label source-title
+        :on-click #(open-selected-source! context)}
+       (when selected-source-location
+         (str "↗ " (source-basename (:url selected-source-location))
+              ":" (:line selected-source-location)))]]
+     [flow-strip context sections graph]]))
+
+(defn- empty-view [{:keys [state] :as context}]
+  (let [{:keys [bridge-ready? empty-message picker-active? snapshot-running? hover-label]}
+        @state]
+    [:div#empty
+     (cond
+       (not bridge-ready?)
+       [:div.empty-card.empty-warning
+        [:div.empty-mark "!"]
+        [:h2 "Inspector not connected"]
+        [:p empty-message]]
+
+       snapshot-running?
+       [:div.empty-card
+        [:div.empty-mark.spinning "◌"]
+        [:h2 "Analyzing selected element…"]
+        [:p "Tracing components, props and subscriptions."]]
+
+       picker-active?
+       [:div.empty-card.picking
+        [:div.empty-mark "⌖"]
+        [:h2 "Click an element in the page"]
+        [:p (if hover-label
+              [:<> "Hovering " [:code hover-label]]
+              "Hover a Reagent element to highlight it.")]
+        [:button.primary {:type :button :on-click #(toggle-picker! context)}
+         "Cancel (Esc)"]]
+
+       :else
+       [:div.empty-card
+        [:div.empty-mark "⌖"]
+        [:h2 "Inspect a Reagent element"]
+        [:p "Pick any element in the page to see the app-db paths, subscriptions, "
+         "props and components that produce it."]
+        [:button.primary {:type :button :on-click #(toggle-picker! context)}
+         "⌖ Choose element"]
+        [:ol.empty-flow {:aria-label "Traced layers"}
+         (for [kind layout/section-order]
+           ^{:key kind}
+           [:li {:class kind} (get-in layout/section-meta [kind :short])])]
+        [:p.empty-keys
+         [:kbd "Ctrl"] "+" [:kbd "Shift"] "+" [:kbd "V"] " toggles the panel · "
+         [:kbd "C"] " choose · " [:kbd "R"] " refresh · "
+         [:kbd "Alt"] "+" [:kbd "↑↓←→"] " walk the DOM"]])]))
+
+(defn- activity-bar [{:keys [graph refresh-running? snapshot-running?]}]
+  (let [{:keys [running? done total]} (:analysis graph)]
+    (cond
+      (or refresh-running? (and snapshot-running? (not running?)))
+      [:div.activity-bar.indeterminate {:aria-hidden true} [:span]]
+
+      running?
+      [:div.activity-bar {:aria-hidden true}
+       [:span {:style {:width (str (* 100 (/ (or done 0) (max 1 (or total 0)))) "%")}}]])))
 
 (defn- panel-view
   [{:keys [state canvas on-close on-detach on-resize-start on-resize-key-down
            on-resize-double-click]
     :as context}]
-  (let [{:keys [bridge-ready? component-highlights? empty-message floating? graph
+  (let [{:keys [bridge-ready? component-highlights? floating? graph
                 has-selection? navigation navigation-running? picker-active?
-                refresh-running? sections selected-source-location snapshot-running?
-                status-message]}
+                refresh-running? sections snapshot-running? status-kind
+                status-message]
+         :as current}
         @state
-        source-title (when selected-source-location
-                       (str "Open " (:component-name selected-source-location)
-                            " at " (:url selected-source-location)
-                            ":" (:line selected-source-location)
-                            ":" (:column selected-source-location)))
         detach-title (if floating?
                        "Attach the panel to the application"
                        "Detach the panel into a floating window")]
-    [:div {:class [:panel-shell (when-not bridge-ready? :preload-missing)]}
+    [:div {:class [:panel-shell (when-not bridge-ready? :preload-missing)]
+           :tab-index -1
+           :on-key-down #(panel-key-down! context %)}
      (when-not floating?
        [:div {:class :panel-resize-handle
               :role :separator
@@ -977,78 +1304,92 @@
               :on-pointer-down on-resize-start
               :on-key-down on-resize-key-down
               :on-double-click on-resize-double-click}])
-     [:header
-      [:strong "re-frame.vertica"]
-      [:span#status status-message]
+     [:header.toolbar
+      [:div.brand {:title "re-frame.vertica"}
+       [:span.brand-mark {:aria-hidden true} "◆"]
+       [:strong "re-frame.vertica"]]
+      [toolbar-button
+       {:id :choose
+        :class :primary
+        :data-active picker-active?
+        :aria-pressed (boolean picker-active?)
+        :aria-keyshortcuts "C"
+        :disabled (or (not bridge-ready?) snapshot-running?)
+        :title (if picker-active?
+                 "Cancel choosing (Esc)"
+                 "Choose an element in the page (C)")
+        :on-click #(toggle-picker! context)}
+       (if picker-active? "×" "⌖")
+       (if picker-active? "Cancel" "Choose")]
       [:div#tree-nav {:role :group :aria-label "Navigate selected DOM element"}
-       (for [[direction label title] navigation-controls]
+       (for [[direction label title shortcut] navigation-controls]
          ^{:key direction}
          [:button {:type :button
                    :data-direction direction
-                   :title title
+                   :title (str title " (" (str/replace shortcut "Arrow" "") ")")
                    :aria-label title
+                   :aria-keyshortcuts shortcut
                    :disabled (or (not bridge-ready?)
                                  snapshot-running?
                                  navigation-running?
                                  (not (get navigation direction)))
                    :on-click #(navigate-selected! context direction)}
           label])]
-      [:button#open-source
-       {:type :button
-        :hidden (nil? selected-source-location)
-        :title source-title
-        :aria-label source-title
-        :on-click #(open-selected-source! context)}
-       (when selected-source-location
-         (str "↗ " (source-basename (:url selected-source-location))
-              ":" (:line selected-source-location)))]
-      [:button#refresh
-       {:type :button
-        :class (when (or refresh-running? snapshot-running?) :loading)
+      [:span.toolbar-spacer]
+      [toolbar-button
+       {:id :refresh
+        :class [:quiet (when (or refresh-running? snapshot-running?) :loading)]
         :disabled (or (not bridge-ready?) refresh-running? snapshot-running?)
         :aria-busy (or refresh-running? snapshot-running?)
-        :title "Refresh provenance and source-map argument names"
+        :aria-keyshortcuts "R"
+        :title "Refresh provenance and source-map argument names (R)"
         :on-click #(refresh-inspector! context)}
-       "↻ Refresh"]
-      [:button#component-boxes
-       {:type :button
-        :aria-pressed component-highlights?
+       "↻" "Refresh"]
+      [toolbar-button
+       {:id :component-boxes
+        :class :quiet
+        :aria-pressed (boolean component-highlights?)
+        :aria-keyshortcuts "B"
         :disabled (not bridge-ready?)
         :title (if component-highlights?
-                 "Hide Reagent component boxes"
-                 "Show Reagent component boxes")
+                 "Hide Reagent component boxes on the page (B)"
+                 "Show Reagent component boxes on the page (B)")
         :on-click #(toggle-component-boxes! context)}
-       "◇ Boxes"]
-      [:button#choose
-       {:type :button
-        :data-active picker-active?
-        :disabled (or (not bridge-ready?) snapshot-running?)
-        :title "Choose an element in the page"
-        :on-click #(toggle-picker! context)}
-       (if picker-active? "× Cancel" "⌖ Choose")]
-      [:button#detach
-       {:type :button
+       "◇" "Boxes"]
+      [toolbar-button
+       {:id :detach
+        :class :quiet
         :title detach-title
         :aria-label detach-title
         :on-click on-detach}
-       (if floating? "↙ Attach" "↗ Detach")]
+       (if floating? "↙" "↗")
+       (if floating? "Attach" "Detach")]
       [:button#close
        {:type :button
+        :class :quiet
         :title "Close panel (Ctrl+Shift+V)"
         :aria-label "Close panel"
         :on-click on-close}
        "×"]]
+     [activity-bar current]
+     (when (and has-selection? bridge-ready?)
+       [selection-bar context sections graph])
      [:main
       [:section#canvas-wrap
        {:ref #(reset! canvas %)}
-       (into
-         [:div#graph
-          {:role :region
-           :aria-label "re-frame data flow from app-db paths to the selected element"}]
-         (map (fn [section]
-                ^{:key (:kind section)} [section-view context section graph])
-              sections))
-       [:div#empty {:hidden has-selection?} empty-message]]]]))
+       (if (and has-selection? bridge-ready?)
+         (into
+           [:div#graph
+            {:role :region
+             :aria-label "re-frame data flow from app-db paths to the selected element"}]
+           (map (fn [section]
+                  ^{:key (:kind section)} [section-view context section graph])
+                sections))
+         [empty-view context])]]
+     [:footer.status-bar
+      [:span {:class [:status-dot (or status-kind :ok)] :aria-hidden true}]
+      [:span#status {:role :status :title status-message} status-message]
+      [:span.status-hint "Ctrl+Shift+V"]]]))
 
 (defn panel-error-message [error]
   (let [message (or (some-> error .-message)
@@ -1065,6 +1406,7 @@
            :sections []
            :has-selection? false
            :empty-message select-element-message
+           :status-kind :warn
            :status-message (if retry?
                              "Retrying selected element…"
                              "Choose another Reagent element.")
@@ -1079,11 +1421,14 @@
 (defn- panel-error-view [context boundary error]
   (let [{:keys [on-close]} context]
     [:div.panel-shell.panel-render-failed
-     [:header
-      [:strong "re-frame.vertica"]
+     [:header.toolbar
+      [:div.brand
+       [:span.brand-mark {:aria-hidden true} "◆"]
+       [:strong "re-frame.vertica"]]
       [:span#status "The selected element could not be displayed"]
       [:button#close
        {:type :button
+        :class :quiet
         :title "Close panel (Ctrl+Shift+V)"
         :aria-label "Close panel"
         :on-click on-close}
@@ -1169,6 +1514,9 @@
                        :has-selection? false
                        :empty-message select-element-message
                        :status-message "Ready"
+                       :status-kind :ok
+                       :hover-label nil
+                       :collapsed-sections #{}
                        :navigation {}
                        :component-highlights?
                        (component-boxes-preference {:storage storage})

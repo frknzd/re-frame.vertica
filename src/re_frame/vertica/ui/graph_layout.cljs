@@ -4,11 +4,21 @@
 (def section-order [:app-db-path :subscription :prop :component :element])
 
 (def section-meta
-  {:app-db-path {:title "APP-DB" :identity "PATH" :value "VALUE"}
-   :subscription {:title "SUBSCRIPTIONS" :identity "QUERY" :value "VALUE"}
-   :prop {:title "PROPS" :identity "ARGUMENT" :value "VALUE"}
-   :component {:title "REAGENT COMPONENTS" :identity "COMPONENT"}
-   :element {:title "SELECTED ELEMENT" :identity "ELEMENT"}})
+  {:app-db-path {:title "APP-DB" :short "app-db" :identity "PATH" :value "VALUE"
+                 :hint "Paths whose change alters the selected element"
+                 :empty "No contributing app-db paths"}
+   :subscription {:title "SUBSCRIPTIONS" :short "subs" :identity "QUERY" :value "VALUE"
+                  :hint "Level 0 is read by the component; deeper levels feed it"
+                  :empty "The component reads no subscriptions"}
+   :prop {:title "PROPS" :short "props" :identity "ARGUMENT" :value "VALUE"
+          :hint "Arguments passed to the leaf component"
+          :empty "The component takes no arguments"}
+   :component {:title "REAGENT COMPONENTS" :short "components" :identity "COMPONENT"
+               :hint "Render owners, innermost first"
+               :empty "No owning Reagent component"}
+   :element {:title "SELECTED ELEMENT" :short "element" :identity "ELEMENT"
+             :hint "The DOM element being inspected"
+             :empty "No element"}})
 
 (defn compare-nodes [a b]
   (let [label-order (compare (str (:label a)) (str (:label b)))]

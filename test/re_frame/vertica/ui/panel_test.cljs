@@ -102,3 +102,39 @@
              (components-for-db-node {:state indexed} {:association-path path}))))
     (is (= [a b] (components-for-db-node {:state indexed}
                                          {:association-path [":items" "0"]})))))
+
+(deftest splits-qualified-names-without-shortening
+  (let [split (deref #'panel/split-qualified-name)]
+    (is (= ["app.views/" "person-name"] (split "app.views/person-name")))
+    (is (= [nil "anonymous"] (split "anonymous")))
+    (is (= [nil "[:app/name]"] (split "[:app/name]")))
+    (is (= [nil "a/"] (split "a/")))))
+
+(deftest summarizes-selection-counts
+  (let [summary (deref #'panel/selection-summary)]
+    (is (= "1 path · 2 subscriptions · 0 props · 1 component"
+           (summary [{:kind :app-db-path :nodes [{}]}
+                     {:kind :subscription :nodes [{} {}]}
+                     {:kind :prop :nodes []}
+                     {:kind :component :nodes [{}]}])))))
+
+(deftest polling-skips-equal-state-updates
+  (let [assoc-changed! (deref #'panel/assoc-changed!)
+        state (r/atom {:navigation {:parent true}})
+        before @state]
+    (assoc-changed! state :navigation {:parent true})
+    (is (identical? before @state))
+    (assoc-changed! state :navigation {:parent false})
+    (is (= {:parent false} (:navigation @state)))))
+
+(deftest renders-empty-sections-compactly
+  (let [section-view (deref #'panel/section-view)
+        state (r/atom {:collapsed-sections #{} :graph {:edges []}})
+        html (rdom-server/render-to-static-markup
+               [section-view {:state state :inspected-window js/globalThis}
+                {:kind :prop :title "PROPS" :identity "ARGUMENT" :value "VALUE"
+                 :empty "The component takes no arguments" :nodes []}
+                {:edges []}])]
+    (is (re-find #"empty-section" html))
+    (is (re-find #"The component takes no arguments" html))
+    (is (not (re-find #"column-headings" html)))))
