@@ -64,12 +64,19 @@
              :selection (some-> element react/element-label)
              :navigation (navigation-state @state/selected-element)})))
 
-(defn snapshot
-  ([] (snapshot false))
+(defn snapshot-data
+  "The snapshot as a value, for the in-page panel. It runs in the same
+  JavaScript runtime, so a Transit round-trip (which costs more than
+  assembling a large snapshot) would only copy it."
+  ([] (snapshot-data false))
   ([restart?]
    (let [element (or @state/hover-element @state/selected-element)]
-     (encode (assoc (analysis/snapshot element restart?)
-                    :navigation (navigation-state @state/selected-element))))))
+     (assoc (analysis/snapshot element restart?)
+            :navigation (navigation-state @state/selected-element)))))
+
+(defn snapshot
+  ([] (snapshot false))
+  ([restart?] (encode (snapshot-data restart?))))
 
 (defn stop-analysis []
   (analysis/cancel!)

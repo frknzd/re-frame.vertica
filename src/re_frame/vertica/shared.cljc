@@ -20,6 +20,16 @@
            (pr-str %))
         path))
 
+(defn sort-by-key
+  "Like `sort-by`, but computes each key once. `sort-by` calls keyfn inside
+  the comparator, so an expensive key (pr-str, juxt) runs O(n log n) times.
+  Stable, so the order is the same as `sort-by`'s."
+  [keyfn coll]
+  (->> coll
+       (mapv (fn [x] [(keyfn x) x]))
+       (sort-by #(nth % 0))
+       (mapv #(nth % 1))))
+
 (defn path-prefix?
   [prefix path]
   (and (< (count prefix) (count path))
@@ -40,8 +50,7 @@
                        paths)]
     (->> paths
          (remove prefixes)
-         (sort-by pr-str)
-         vec)))
+         (sort-by-key pr-str))))
 
 (defn path-label [path]
   (str "["
@@ -104,7 +113,5 @@
   {:app-db-path 0 :subscription 1 :prop 2 :component 3 :element 4})
 
 (defn deterministic-graph [nodes edges]
-  {:nodes (->> nodes
-               (sort-by (juxt #(get layer-order (:kind %) 99) :label :id))
-               vec)
-   :edges (->> edges (sort-by (juxt :from :to :kind)) distinct vec)})
+  {:nodes (sort-by-key (juxt #(get layer-order (:kind %) 99) :label :id) nodes)
+   :edges (->> edges (sort-by-key (juxt :from :to :kind)) distinct vec)})

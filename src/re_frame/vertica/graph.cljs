@@ -73,7 +73,7 @@
         concrete (if (nil? wildcard-index) path (subvec path 0 wildcard-index))]
     (get-in app-db concrete)))
 
-(declare replay-subscription-value add-paths)
+(declare replay-subscription-value)
 
 (defn- fallback-value [reaction complete?]
   (reset! complete? false)
@@ -232,15 +232,71 @@
                             true))]
       {:steps steps
        :count n
+       ;; Per step: collections embedded in its baseline output (see
+       ;; `embeds-perturbed?`), filled on first use.
+       :embedded (js/Array. n)
        :reactions reactions
        :complete? all-complete?})))
 
+(declare reference-value?)
+
+(defn- embedded-references
+  "Identity set of the collections reachable from value, or nil when that
+  cannot be known without realizing a lazy sequence."
+  [value]
+  (let [refs (js/Set.)
+        stack #js [value]]
+    (loop []
+      (if (zero? (alength stack))
+        refs
+        (let [v (.pop stack)]
+          (cond
+            (or (not (reference-value? v)) (.has refs v)) (recur)
+            (and (instance? LazySeq v) (not (realized? v))) nil
+            :else
+            (do
+              (.add refs v)
+              (cond
+                (map? v) (reduce-kv (fn [_ _ child] (.push stack child)) nil v)
+                (or (vector? v) (set? v)) (reduce (fn [_ child] (.push stack child)) nil v)
+                (array? v) (.forEach v (fn [child] (.push stack child)))
+                (instance? LazySeq v) (.push stack (seq v))
+                ;; Push the tail, not its items: it may be an unrealized LazySeq.
+                (seq? v) (do (.push stack (first v)) (.push stack (rest v))))
+              (recur))))))))
+
+(defn- embeds-perturbed?
+  "True when the baseline output of step i contains (by identity) a collection
+  along a perturbed path. Such an output changes even when the step never read
+  the perturbed value: a subscription that sorts entities by :rank returns the
+  entities, so perturbing their :title changes it."
+  [plan i baseline-value baseline-db perturbed-paths]
+  (let [cache (:embedded plan)
+        refs (or (aget cache i)
+                 (let [refs (or (embedded-references baseline-value) ::unknown)]
+                   (aset cache i refs)
+                   refs))]
+    (or (keyword? refs)
+        (nil? baseline-db)
+        (boolean
+          (some (fn [path]
+                  (loop [cur baseline-db
+                         segs (seq path)]
+                    (cond
+                      (not (reference-value? cur)) false
+                      (.has refs cur) true
+                      (nil? segs) false
+                      (= shared/wildcard (first segs)) true
+                      :else (recur (get cur (first segs)) (next segs)))))
+                perturbed-paths)))))
+
 (defn- run-replay-plan
   "Execute a compiled replay plan against `app-db`. When `baseline-values` (a JS
-  array from the baseline run) is supplied, skips subscriptions whose inputs are
-  unchanged and layer-2 subscriptions whose read paths do not overlap
-  `perturbed-paths`."
-  [plan app-db baseline-values perturbed-paths]
+  array from the baseline run over `baseline-db`) is supplied, skips
+  subscriptions whose inputs are unchanged, and layer-2 subscriptions whose
+  read paths do not overlap `perturbed-paths` and whose output embeds nothing
+  along them."
+  [plan app-db baseline-values perturbed-paths baseline-db]
   (let [steps (:steps plan)
         n (:count plan)
         values (js/Array. n)
@@ -265,7 +321,9 @@
                        (case kind
                          :app-db
                          (and (some? (.-read-paths step))
-                              (not (read-paths-affected? (.-read-paths step) perturbed-paths)))
+                              (not (read-paths-affected? (.-read-paths step) perturbed-paths))
+                              (not (embeds-perturbed? plan i (aget baseline-values i)
+                                                      baseline-db perturbed-paths)))
                          :sub
                          (zero? (aget changed (.-sub-slot step)))
                          :sub-vec
@@ -382,51 +440,6 @@
       :complete? complete?
       :reason (when-not complete? "Subscription replay was incomplete.")})))
 
-(defn- add-traces [graph traces app-db evidence classifications]
-  (reduce-kv
-    (fn [g query-v analysis]
-      (let [sub-id (subscription-id query-v)]
-        (if (contains? (:nodes g) sub-id)
-          (-> g
-              (update-in [:nodes sub-id :complete?] #(and % (:complete? analysis)))
-              (add-paths sub-id analysis app-db evidence classifications))
-          g)))
-    graph traces))
-
-(defn- add-paths [graph sub-id analysis app-db evidence classifications]
-  (reduce
-    (fn [g path]
-      (let [id (cached [:path-id path] #(shared/stable-id :app-db-path path))
-            existing (get-in g [:nodes id])
-            with-node
-            (cond
-              (nil? existing)
-              (let [base (cached [:path-node id]
-                                 (fn []
-                                   (let [value (path-value app-db path)
-                                         token (token-for! id value)
-                                         preview (value-preview value 1200)]
-                                     {:id id :kind :app-db-path :label (shared/path-label path)
-                                      :path path
-                                      :association-path (shared/association-path path)
-                                      :specificity (count path)
-                                      :preview (:text preview)
-                                      :preview-truncated? (:truncated? preview)
-                                      :token token})))]
-                (add-node g id
-                          (assoc base
-                                 :evidence evidence
-                                 :reason (get-in classifications [path :reason]))))
-
-              (and (= evidence :confirmed) (not= :confirmed (:evidence existing)))
-              (-> g
-                  (assoc-in [:nodes id :evidence] :confirmed)
-                  (assoc-in [:nodes id :reason] nil))
-
-              :else g)]
-        (add-edge with-node {:from id :to sub-id :kind :data-input})))
-    graph (:paths analysis)))
-
 (declare add-subscription)
 
 (defn- add-subscription [graph reaction query-v]
@@ -525,34 +538,43 @@
                  {} traces)
       traces)))
 
-(defn- traces-with-status [traces classifications status]
-  (reduce-kv
-    (fn [result query analysis]
-      (assoc result query
-             (update analysis :paths
-                     (fn [paths]
-                       (filterv #(= status (get-in classifications [% :status])) paths)))))
-    {} traces))
-
 (defn- add-discovered-paths
-  "Attach each discovered path to the trace that already holds one of its
-  prefixes (or itself)."
-  [traces discovered]
+  "Attach each path the render read through this input's value to the trace
+  whose paths share its longest proper prefix: a read of [:todos 3 :title]
+  belongs with a trace that read [:todos 3 :rank] or [:todos]. A path that
+  shares no prefix goes to `root-query`'s trace when `fallback?`, since the
+  input's value delivered it."
+  [traces root-query discovered fallback?]
   (if (empty? discovered)
     traces
-    (reduce-kv
-      (fn [result query {:keys [paths] :as analysis}]
-        (let [known (set paths)
-              extra (->> discovered
-                         (remove known)
-                         (filter (fn [path]
+    (let [;; prefix -> queries whose paths start with (or equal) it
+          prefixes (persistent!
+                     (reduce-kv
+                       (fn [index query {:keys [paths]}]
+                         (reduce (fn [index path]
                                    (let [path (vec path)]
-                                     (some #(contains? known (subvec path 0 %))
-                                           (range 1 (count path))))))
-                         vec)]
-          (assoc result query
-                 (cond-> analysis (seq extra) (update :paths #(vec (concat % extra)))))))
-      {} traces)))
+                                     (reduce (fn [index n]
+                                               (let [prefix (subvec path 0 n)]
+                                                 (assoc! index prefix
+                                                         (conj (get index prefix #{}) query))))
+                                             index (range 1 (inc (count path))))))
+                                 index paths))
+                       (transient {}) traces))
+          known (into #{} (comp (mapcat :paths) (map vec)) (vals traces))
+          extra (reduce
+                  (fn [extra path]
+                    (let [path (vec path)]
+                      (if (contains? known path)
+                        extra
+                        (let [targets (or (some #(get prefixes (subvec path 0 %))
+                                                (range (dec (count path)) 0 -1))
+                                          (when (and fallback? (contains? traces root-query))
+                                            #{root-query}))]
+                          (reduce #(update %1 %2 (fnil conj []) path) extra targets)))))
+                  {} (distinct discovered))]
+      (reduce-kv (fn [result query paths]
+                   (update-in result [query :paths] #(vec (concat % paths))))
+                 traces extra))))
 
 (defn prepare
   "Fast, synchronous part of an analysis: owners, props, subscriptions, and
@@ -609,13 +631,18 @@
         discovered (causal/discover-render-reads
                      render-oracle (map :reaction direct-inputs) app-db
                      (->> traced (mapcat #(mapcat :paths (vals (:relevant-traces %)))) distinct))
+        discovered-by-query (zipmap (map :query direct-inputs) (:reactions discovered))
         inputs
         (mapv
           (fn [{:keys [query reaction props relevant-traces] :as input}]
-            (let [relevant-traces (add-discovered-paths relevant-traces discovered)
+            (let [relevant-traces
+                  (cond-> (add-discovered-paths relevant-traces query
+                                                (get discovered-by-query query) true)
+                    ;; Argument reads belong to the inputs that supplied them.
+                    (seq props) (add-discovered-paths query (:argv discovered) false))
                   candidate-paths (->> relevant-traces vals (mapcat :paths) distinct vec)
                   plan (delay (compile-replay-plan reaction query (:trace-map input)))
-                  baseline-replay (delay (run-replay-plan @plan app-db nil nil))]
+                  baseline-replay (delay (run-replay-plan @plan app-db nil nil nil))]
               (assoc input
                      :relevant-traces relevant-traces
                      :candidate-paths candidate-paths
@@ -632,14 +659,14 @@
                                       (run-replay-plan @plan counterfactual-db
                                                        (when (:complete? @baseline-replay)
                                                          (:values-array @baseline-replay))
-                                                       nil)))
+                                                       nil nil)))
                           :replay-with-paths (fn [counterfactual-db perturbed-paths]
                                                (if (identical? counterfactual-db app-db)
                                                  @baseline-replay
                                                  (run-replay-plan @plan counterfactual-db
                                                                   (when (:complete? @baseline-replay)
                                                                     (:values-array @baseline-replay))
-                                                                  perturbed-paths)))
+                                                                  perturbed-paths app-db)))
                           :prop-sources props
                           :oracle render-oracle
                           :root-reaction reaction})))))
@@ -660,7 +687,9 @@
      :inputs inputs
      :render-oracle render-oracle
      :total (reduce + (map #(count (:candidate-paths %)) inputs))
-     :cache (atom {})}))
+     :cache (atom {})
+     ;; Incremental snapshot state; see `assemble`.
+     :assembly (atom nil)}))
 
 (defn freshness
   "Whether the analysis still describes the live application.
@@ -712,6 +741,8 @@
                         (:inputs ctx)))
    :total (:total ctx)})
 
+(declare absorb!)
+
 (defn step!
   "Run one unit of counterfactual work. Returns true while work remains."
   [ctx]
@@ -720,76 +751,189 @@
                                           (causal/classifier-done? @(:classifier %))))
                                 (:inputs ctx)))]
     (do (causal/classify-step! @(:classifier input))
+        ;; Absorbing each step's results here spreads snapshot work across
+        ;; the analysis slices instead of piling it onto the next refresh.
+        (absorb! ctx)
         (not (done? ctx)))
     false))
+
+;; ---------------------------------------------------------------------------
+;; Incremental assembly
+;;
+;; A snapshot is requested several times per second while an analysis runs.
+;; Everything except app-db path nodes is fixed for an analysis, so it is built
+;; once; each request then absorbs only the classifications that finished since
+;; the previous one. Nodes and edges live in sorted maps keyed by their
+;; deterministic order, so no request re-sorts the graph.
+
+(defn- node-sort-key [{:keys [kind label id]}]
+  [(get shared/layer-order kind 99) label id])
+
+(defn- edge-sort-key [{:keys [from to kind]}]
+  [from to kind])
+
+(defn- graph-base
+  "The graph without app-db path nodes, plus, for each input, the nodes that
+  existed when the full build added that input's traces (a trace's paths are
+  attached only when its subscription node exists by then)."
+  [{:keys [element components leaf-component leaf-arguments
+           prop-descriptors sourced-prop-ids inputs]}]
+  (let [leaf-id (:id leaf-component)
+        element-id (react/object-id "element" element)
+        initial {:nodes {element-id {:id element-id :kind :element
+                                     :label (or (react/element-label element) "No element")
+                                     :preview (cached [:preview element-id]
+                                                      #(shared/bounded-preview element))
+                                     :token (token-for! element-id element)}}
+                 :edges #{}}
+        with-components
+        (reduce
+          (fn [graph {:keys [id name reaction adapter]}]
+            (add-node graph id
+                      {:id id :kind :component :label name
+                       :adapter adapter :token (token-for! id reaction)
+                       :preview (str (cljs.core/name adapter) " Reagent component")}))
+          initial components)
+        with-props
+        (reduce
+          (fn [graph {:keys [id index value]}]
+            (let [preview (cached [:preview id] #(value-preview value 600))
+                  graph (add-node graph id
+                                  {:id id :kind :prop :label (str "arg " (inc index))
+                                   :component-name (:name leaf-component)
+                                   :argument-index index
+                                   :argument-count (count leaf-arguments)
+                                   :preview (:text preview)
+                                   :preview-truncated? (:truncated? preview)
+                                   :complete? (contains? sourced-prop-ids id)
+                                   :reason (when-not (contains? sourced-prop-ids id)
+                                             "Exact prop value; no identity-preserving subscription source was found.")
+                                   :token (token-for! id value)})]
+              (add-edge graph {:from id :to leaf-id :kind :render-input})))
+          with-components prop-descriptors)
+        [with-inputs visible]
+        (reduce
+          (fn [[graph visible] {:keys [query reaction direct? props relevant-traces]}]
+            (let [sub-id (subscription-id query)
+                  with-sub (add-subscription graph reaction query)
+                  ;; A trace marks its subscription incomplete whether or not
+                  ;; any of its paths are verified yet.
+                  with-complete
+                  (reduce-kv (fn [g trace-query analysis]
+                               (let [trace-id (subscription-id trace-query)]
+                                 (if (contains? (:nodes g) trace-id)
+                                   (update-in g [:nodes trace-id :complete?]
+                                              #(and % (:complete? analysis)))
+                                   g)))
+                             with-sub relevant-traces)
+                  with-render (if direct?
+                                (add-edge with-complete {:from sub-id :to leaf-id :kind :render-input})
+                                with-complete)]
+              [(reduce (fn [g {:keys [prop-id]}]
+                         (add-edge g {:from sub-id :to prop-id :kind :data-input}))
+                       with-render props)
+               (conj visible (:nodes with-sub))]))
+          [with-props []] inputs)
+        component-ids (->> components (map :id) (filter #(contains? (:nodes with-inputs) %)) vec)
+        ownership (concat (map (fn [[parent child]]
+                                 {:from parent :to child :kind :render-ownership})
+                               (partition 2 1 component-ids))
+                          (when-let [last-component (peek component-ids)]
+                            [{:from last-component :to element-id :kind :render-ownership}]))
+        graph (reduce add-edge with-inputs ownership)]
+    {:nodes (into (sorted-map) (map (juxt node-sort-key identity)) (vals (:nodes graph)))
+     :edges (into (sorted-map) (map (juxt edge-sort-key identity)) (:edges graph))
+     :visible visible
+     :path-queries (mapv (fn [{:keys [relevant-traces]}]
+                           (reduce-kv (fn [index query {:keys [paths]}]
+                                        (reduce #(update %1 %2 (fnil conj []) query) index paths))
+                                      {} relevant-traces))
+                         inputs)
+     :cursors (vec (repeat (count inputs) 0))
+     ;; path-id -> {:base node :confirmed? bool :input i :reason r}; see
+     ;; `absorb-path`.
+     :paths {}}))
+
+(defn- path-node-base [app-db id path]
+  (let [value (path-value app-db path)
+        token (token-for! id value)
+        preview (value-preview value 1200)]
+    {:id id :kind :app-db-path :label (shared/path-label path)
+     :path path
+     :association-path (shared/association-path path)
+     :specificity (count path)
+     :preview (:text preview)
+     :preview-truncated? (:truncated? preview)
+     :token token}))
+
+(defn- absorb-path
+  "Add the verified `path` of input i to the assembly. The node is
+  confirmed when any input confirms it; otherwise it is inconclusive with the
+  reason of the first input (in input order) that found it inconclusive. This
+  is independent of the order in which classifications finish."
+  [assembly app-db i path {:keys [status reason]}]
+  (let [visible (nth (:visible assembly) i)
+        queries (filterv #(contains? visible (subscription-id %))
+                         (get (nth (:path-queries assembly) i) path))]
+    (if (empty? queries)
+      assembly
+      (let [id (shared/stable-id :app-db-path path)
+            previous (get-in assembly [:paths id])
+            ;; Built once per path, even when several inputs verify it.
+            base (or (:base previous) (path-node-base app-db id path))
+            confirmed? (or (:confirmed? previous) (= :confirmed status))
+            [input reason] (if (and (= :inconclusive status)
+                                    (or (nil? (:input previous)) (< i (:input previous))))
+                             [i reason]
+                             [(:input previous) (:reason previous)])
+            node (assoc base
+                        :evidence (if confirmed? :confirmed :inconclusive)
+                        :reason (when-not confirmed? reason))]
+        (-> assembly
+            (assoc-in [:paths id] {:base base :confirmed? confirmed? :input input :reason reason})
+            (update :nodes assoc (node-sort-key node) node)
+            (update :edges
+                    (fn [edges]
+                      (reduce (fn [edges query]
+                                (let [edge {:from id :to (subscription-id query) :kind :data-input}]
+                                  (assoc edges (edge-sort-key edge) edge)))
+                              edges queries))))))))
+
+(defn- absorb-results
+  "Absorb the classifications finished since the previous assembly."
+  [assembly {:keys [inputs app-db]}]
+  (reduce
+    (fn [assembly [i {:keys [classifier]}]]
+      (if-not (realized? classifier)
+        assembly
+        (let [log (causal/classifier-log @classifier)
+              n (alength log)]
+          (loop [j (nth (:cursors assembly) i)
+                 assembly assembly]
+            (if (< j n)
+              (let [[path classification] (aget log j)]
+                (recur (inc j)
+                       (if (contains? #{:confirmed :inconclusive} (:status classification))
+                         (absorb-path assembly app-db i path classification)
+                         assembly)))
+              (assoc-in assembly [:cursors i] n))))))
+    assembly (map-indexed vector inputs)))
+
+(defn- absorb!
+  "Bring the incremental snapshot state up to date with the classifier logs."
+  [{:keys [assembly cache] :as ctx}]
+  (binding [*job-cache* cache]
+    (swap! assembly #(absorb-results (or % (graph-base ctx)) ctx))))
 
 (defn assemble
   "Build a snapshot from the paths verified so far. Unverified candidates are
   omitted until their classification completes."
-  [{:keys [element app-db warning components leaf-component leaf-arguments
-           prop-descriptors sourced-prop-ids inputs cache] :as ctx}]
+  [{:keys [element app-db warning components cache] :as ctx}]
   (binding [*job-cache* cache]
-    (let [leaf-id (:id leaf-component)
-          element-id (react/object-id "element" element)
-          initial {:nodes {element-id {:id element-id :kind :element
-                                       :label (or (react/element-label element) "No element")
-                                       :preview (cached [:preview element-id]
-                                                        #(shared/bounded-preview element))
-                                       :token (token-for! element-id element)}}
-                   :edges #{}}
-          with-components
-          (reduce
-            (fn [graph {:keys [id name reaction adapter]}]
-              (add-node graph id
-                        {:id id :kind :component :label name
-                         :adapter adapter :token (token-for! id reaction)
-                         :preview (str (cljs.core/name adapter) " Reagent component")}))
-            initial components)
-          with-props
-          (reduce
-            (fn [graph {:keys [id index value]}]
-              (let [preview (cached [:preview id] #(value-preview value 600))
-                    graph (add-node graph id
-                                    {:id id :kind :prop :label (str "arg " (inc index))
-                                     :component-name (:name leaf-component)
-                                     :argument-index index
-                                     :argument-count (count leaf-arguments)
-                                     :preview (:text preview)
-                                     :preview-truncated? (:truncated? preview)
-                                     :complete? (contains? sourced-prop-ids id)
-                                     :reason (when-not (contains? sourced-prop-ids id)
-                                               "Exact prop value; no identity-preserving subscription source was found.")
-                                     :token (token-for! id value)})]
-                (add-edge graph {:from id :to leaf-id :kind :render-input})))
-            with-components prop-descriptors)
-          with-inputs
-          (reduce
-            (fn [graph {:keys [query reaction direct? props relevant-traces classifier]}]
-              (let [sub-id (subscription-id query)
-                    with-sub (add-subscription graph reaction query)
-                    classifications (if (realized? classifier)
-                                      (causal/classifier-results @classifier)
-                                      {})
-                    confirmed (traces-with-status relevant-traces classifications :confirmed)
-                    inconclusive (traces-with-status relevant-traces classifications :inconclusive)
-                    with-confirmed (add-traces with-sub confirmed app-db :confirmed classifications)
-                    with-uncertain (add-traces with-confirmed inconclusive app-db :inconclusive classifications)
-                    with-render (if direct?
-                                  (add-edge with-uncertain {:from sub-id :to leaf-id :kind :render-input})
-                                  with-uncertain)]
-                (reduce (fn [g {:keys [prop-id]}]
-                          (add-edge g {:from sub-id :to prop-id :kind :data-input}))
-                        with-render props)))
-            with-props inputs)
-          component-ids (->> components (map :id) (filter #(contains? (:nodes with-inputs) %)) vec)
-          ownership (concat (map (fn [[parent child]]
-                                   {:from parent :to child :kind :render-ownership})
-                                 (partition 2 1 component-ids))
-                            (when-let [last-component (peek component-ids)]
-                              [{:from last-component :to element-id :kind :render-ownership}]))
-          graph (reduce add-edge with-inputs ownership)
-          ordered (shared/deterministic-graph (vals (:nodes graph)) (:edges graph))
-          app-db-paths (mapv :path (filter #(= :app-db-path (:kind %)) (:nodes ordered)))
+    (let [{:keys [nodes edges]} (absorb! ctx)
+          ordered {:nodes (vec (vals nodes)) :edges (vec (vals edges))}
+          app-db-paths (into [] (comp (filter #(= :app-db-path (:kind %))) (map :path))
+                             (:nodes ordered))
           _ (reset! state/app-db-paths app-db-paths)
           warnings (vec (concat @state/runtime-warnings
                                 (when warning [warning])

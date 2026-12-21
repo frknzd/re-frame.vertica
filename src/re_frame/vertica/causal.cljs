@@ -2,6 +2,7 @@
   (:require [clojure.string :as str]
             [goog.object :as gobj]
             [re-frame.vertica.react :as react]
+            [re-frame.vertica.shared :as shared]
             [re-frame.vertica.tracker :as tracker]
             [reagent.impl.component :as reagent-component]))
 
@@ -115,25 +116,43 @@
         :else value))))
 
 (defn- event-attribute? [key]
-  (boolean (re-find #"^on(?:-|[A-Z])" key)))
+  (and (str/starts-with? key "on")
+       (boolean (re-find #"^on(?:-|[A-Z])" key))))
 
 (declare normalize-visible-value)
 
+(defn- visible-attribute-key
+  "The string key under which an attribute is visible, or nil when hidden."
+  [raw-key value]
+  (when-not (fn? value)
+    (let [key (if (keyword? raw-key) (name raw-key) (str raw-key))]
+      (case key
+        ("children" "key" "ref") nil
+        (when-not (event-attribute? key) key)))))
+
+(defn- reduce-visible-attributes
+  "Reduce f over [acc key raw-value] for each visible attribute; honors `reduced`."
+  [f acc attributes]
+  (let [step (fn [acc raw-key value]
+               (if-let [key (visible-attribute-key raw-key value)]
+                 (f acc key value)
+                 acc))]
+    (cond
+      (map? attributes) (reduce-kv step acc attributes)
+      (and attributes (object? attributes))
+      (let [keys (js/Object.keys attributes)
+            n (alength keys)]
+        (loop [i 0 acc acc]
+          (if (or (>= i n) (reduced? acc))
+            (unreduced acc)
+            (let [k (aget keys i)]
+              (recur (inc i) (step acc k (gobj/get attributes k)))))))
+      :else acc)))
+
 (defn- visible-attributes [attributes]
-  (let [entries (cond
-                  (map? attributes) attributes
-                  (and attributes (object? attributes))
-                  (map (fn [key] [key (gobj/get attributes key)])
-                       (array-seq (js/Object.keys attributes)))
-                  :else [])]
-    (->> entries
-         (keep (fn [[raw-key value]]
-                 (let [key (if (keyword? raw-key) (name raw-key) (str raw-key))]
-                   (when (and (not (contains? #{"children" "key" "ref"} key))
-                              (not (event-attribute? key))
-                              (not (fn? value)))
-                     [key (normalize-visible-value value)]))))
-         (into (sorted-map)))))
+  (reduce-visible-attributes
+    (fn [result key value] (assoc result key (normalize-visible-value value)))
+    (sorted-map) attributes))
 
 (defn- normalize-visible-value
   ([value] (normalize-visible-value value (js/WeakSet.)))
@@ -145,7 +164,7 @@
                                [(str key) (normalize-visible-value child seen)]))
                         value)
      (vector? value) (mapv #(normalize-visible-value % seen) value)
-     (set? value) (->> value (map #(normalize-visible-value % seen)) (sort-by pr-str) vec)
+     (set? value) (->> value (map #(normalize-visible-value % seen)) (shared/sort-by-key pr-str))
      (array? value) (mapv #(normalize-visible-value % seen) (array-seq value))
      (sequential? value) (mapv #(normalize-visible-value % seen) value)
      (and value (object? value)
@@ -171,9 +190,40 @@
               classes (when (seq suffix) (remove str/blank? (str/split suffix #"\.")))
               descriptor {:tag (or element-tag raw)
                           :id id
-                          :classes (vec classes)}]
+                          :classes (vec classes)
+                          :class (when (seq classes) (str/join " " classes))}]
           (.set hiccup-tag-cache raw descriptor)
           descriptor))))
+
+;; Hiccup vector heads, classified once with a string switch instead of
+;; repeated keyword comparisons.
+(def ^:private head-element 0)
+(def ^:private head-fragment 1)
+(def ^:private head-interop 2)
+(def ^:private head-component 3)
+(def ^:private head-other 4)
+
+(defn- head-kind [head]
+  (cond
+    (keyword? head) (case (.-fqn ^js head)
+                      "<>" head-fragment
+                      (">" "f>" "r>") head-interop
+                      head-element)
+    (string? head) head-element
+    (fn? head) head-component
+    :else head-other))
+
+(defonce ^:private tag-parts-cache (js/Map.))
+
+(defn- hiccup-tag-parts
+  "The hiccup-tag descriptor as #js [tag id class] for hot loops."
+  [tag]
+  (let [raw (name tag)]
+    (or (.get tag-parts-cache raw)
+        (let [{:keys [tag id class]} (hiccup-tag tag)
+              parts #js [tag id class]]
+          (.set tag-parts-cache raw parts)
+          parts))))
 
 (defn- react-element? [value]
   (and value (object? value) (some? (gobj/get value "props"))
@@ -187,88 +237,118 @@
 (defn- pending-element? [node]
   (instance? PendingElement node))
 
-(defn- flatten-nodes!
-  "Append the visible nodes of value to the transient out. Host elements stay
-  pending; text and opaque component nodes are final."
-  [out value]
+;; Nested component elements are not rendered: a selected node inside one has a
+;; nearer Reagent owner and is analyzed there. Their visible arguments (Reagent
+;; argv, other props) still identify what they show, so a reordered or
+;; re-parameterized child is a visible change.
+(defn- react-component-node [element]
+  (let [type (gobj/get element "type")]
+    {:kind :opaque-component
+     :name (or (gobj/get type "displayName") (gobj/get type "name") "component")
+     :props (visible-attributes (gobj/get element "props"))}))
+
+(defn- hiccup-component-name [form]
+  (let [head (nth form 0)]
+    (or (gobj/get head "displayName") (gobj/get head "name") "component")))
+
+(defn- interop-component-name [form]
+  (let [component (nth form 1 nil)]
+    (or (some-> component (gobj/get "displayName"))
+        (some-> component (gobj/get "name"))
+        "component")))
+
+(defn- interop-component-node [form]
+  {:kind :opaque-component
+   :name (interop-component-name form)
+   :props {"argv" (normalize-visible-value (vec (drop 2 form)))}})
+
+(defn- hiccup-component-node [form]
+  {:kind :opaque-component
+   :name (hiccup-component-name form)
+   :props {"argv" (normalize-visible-value (vec (rest form)))}})
+
+(declare walk-nodes)
+
+(defn- walk-each [rf acc xs]
+  (loop [acc acc
+         s (seq xs)]
+    (if (or (nil? s) (reduced? acc))
+      acc
+      (recur (walk-nodes rf acc (first s)) (next s)))))
+
+(defn- walk-nodes
+  "Reduce rf over the visible nodes of value, in order. Host elements stay
+  pending; text and opaque component nodes are final. When rf returns a
+  `reduced` value the walk stops and returns it still wrapped, so callers can
+  stop without visiting (or realizing) later siblings."
+  [rf acc value]
   (cond
-    (nil? value) out
+    (nil? value) acc
 
     (react-element? value)
     (let [type (gobj/get value "type")]
       (cond
-        (string? type) (conj! out (PendingElement. :react value))
+        (string? type) (rf acc (PendingElement. :react value))
         ;; A Fragment has no host representation; its visible children occupy
         ;; the surrounding level directly.
         (= "symbol" (js* "typeof ~{}" type))
-        (flatten-nodes! out (gobj/get (gobj/get value "props") "children"))
-        ;; Nested component elements are not rendered: a selected node inside
-        ;; one has a nearer Reagent owner and is analyzed there. Their visible
-        ;; arguments (Reagent argv, other props) still identify what they show,
-        ;; so a reordered or re-parameterized child is a visible change.
-        :else (conj! out {:kind :opaque-component
-                          :name (or (gobj/get type "displayName") (gobj/get type "name")
-                                    "component")
-                          :props (visible-attributes (gobj/get value "props"))})))
+        (walk-nodes rf acc (gobj/get (gobj/get value "props") "children"))
+        :else (rf acc (react-component-node value))))
 
-    ;; Reagent Hiccup special forms.
-    (and (vector? value) (= :<> (first value)))
-    (reduce flatten-nodes! out (drop (if (map? (second value)) 2 1) value))
+    (vector? value)
+    (let [kind (head-kind (nth value 0 nil))]
+      (cond
+        ;; Reagent Hiccup special forms.
+        (== kind head-fragment)
+        (walk-each rf acc (drop (if (map? (nth value 1 nil)) 2 1) value))
+        (== kind head-interop) (rf acc (interop-component-node value))
+        (== kind head-element) (rf acc (PendingElement. :hiccup value))
+        ;; Raw Hiccup component vector, e.g. [row-view id].
+        (== kind head-component) (rf acc (hiccup-component-node value))
+        :else (walk-each rf acc value)))
 
-    (and (vector? value) (contains? #{:> :f> :r>} (first value)))
-    (let [component (second value)]
-      (conj! out {:kind :opaque-component
-                  :name (or (some-> component (gobj/get "displayName"))
-                            (some-> component (gobj/get "name"))
-                            "component")
-                  :props {"argv" (normalize-visible-value (vec (drop 2 value)))}}))
-
-    (and (vector? value) (or (keyword? (first value)) (string? (first value))))
-    (conj! out (PendingElement. :hiccup value))
-
-    ;; Raw Hiccup component vector, e.g. [row-view id].
-    (and (vector? value) (fn? (first value)))
-    (conj! out {:kind :opaque-component
-                :name (or (gobj/get (first value) "displayName") (gobj/get (first value) "name")
-                          "component")
-                :props {"argv" (normalize-visible-value (vec (rest value)))}})
-
-    (array? value) (reduce flatten-nodes! out (array-seq value))
-    (and (sequential? value) (not (string? value))) (reduce flatten-nodes! out value)
+    (array? value) (walk-each rf acc (array-seq value))
+    (and (sequential? value) (not (string? value))) (walk-each rf acc value)
     (or (string? value) (number? value) (keyword? value) (symbol? value))
-    (conj! out {:kind :text :text (str value)})
-    :else out))
+    (rf acc {:kind :text :text (str value)})
+    :else acc))
 
 (defn- flat-nodes [value]
-  (persistent! (flatten-nodes! (transient []) value)))
+  (persistent! (walk-nodes conj! (transient []) value)))
 
-(defn- shallow-element
-  "Tag, visible attributes, and raw children of a pending host element."
+(defn- element-parts
+  "Tag, raw (unnormalized) attributes, and raw children of a pending host
+  element, as a JS array."
   [^PendingElement node]
   (let [form (.-form node)]
-    (if (= :react (.-source node))
+    (if (keyword-identical? :react (.-source node))
       (let [props (gobj/get form "props")]
-        {:tag (gobj/get form "type")
-         :attrs (visible-attributes props)
-         :raw-children (gobj/get props "children")})
-      (let [descriptor (hiccup-tag (first form))
-            second-value (second form)
+        #js [(gobj/get form "type") props (gobj/get props "children")])
+      (let [descriptor (hiccup-tag (nth form 0))
+            second-value (nth form 1 nil)
             attributes (if (map? second-value) second-value {})
             child-start (if (map? second-value) 2 1)
             attributes (cond-> attributes
                          (and (:id descriptor) (not (contains? attributes :id)))
                          (assoc :id (:id descriptor))
-                         (and (seq (:classes descriptor))
+                         (and (:class descriptor)
                               (not (or (contains? attributes :class)
                                        (contains? attributes :className))))
-                         (assoc :class (str/join " " (:classes descriptor))))]
-        {:tag (:tag descriptor)
-         :attrs (visible-attributes attributes)
-         :raw-children (drop child-start form)}))))
+                         (assoc :class (:class descriptor)))]
+        ;; A seq, not a vector: a child list is never itself a Hiccup form.
+        #js [(:tag descriptor) attributes (seq (subvec form (min child-start (count form))))]))))
+
+(defn- shallow-element
+  "Tag, visible attributes, and raw children of a pending host element."
+  [node]
+  (let [parts (element-parts node)]
+    {:tag (aget parts 0)
+     :attrs (visible-attributes (aget parts 1))
+     :raw-children (aget parts 2)}))
 
 (defn- raw-children [^PendingElement node]
   (let [form (.-form node)]
-    (if (= :react (.-source node))
+    (if (keyword-identical? :react (.-source node))
       (gobj/get (gobj/get form "props") "children")
       (drop (if (map? (second form)) 2 1) form))))
 
@@ -289,6 +369,231 @@
 (defn normalize-nodes [value]
   (realize-nodes value))
 
+;; ---------------------------------------------------------------------------
+;; Baseline tape
+;;
+;; Every counterfactual render is compared with the baseline branch. The
+;; baseline is compiled once into a flat preorder array (a "tape"), and the raw
+;; counterfactual Hiccup / React output is matched against it with an integer
+;; cursor. Equivalent to (= baseline (realize-node node)) but without building
+;; normalized nodes, allocating per element, or looking up keyword maps, and it
+;; stops at the first difference.
+;;
+;; Entries:
+;;   element  [op-element tag key->slot (Map) slot-values (array) attrs end]
+;;            followed by its children; `end` is the tape index after them.
+;;   text     [op-text string]
+;;   component [op-component name argv]   ; a Hiccup component vector or
+;;            interop form, shown by its name and normalized arguments
+;;   other    [op-other node]       ; compared with `=`
+
+(def ^:private op-element 0)
+(def ^:private op-text 1)
+(def ^:private op-other 2)
+(def ^:private op-component 3)
+
+(defn- compile-tape! [^js tape node]
+  (cond
+    (and (map? node) (keyword-identical? :element (:kind node)) (== 4 (count node))
+         (map? (:attrs node)) (vector? (:children node)))
+    (let [attrs (:attrs node)
+          index (js/Map.)
+          values #js []
+          pos (.-length tape)]
+      (reduce-kv (fn [_ k v] (.set index k (.-length values)) (.push values v)) nil attrs)
+      (.push tape op-element (:tag node) index values attrs 0)
+      (run! #(compile-tape! tape %) (:children node))
+      (aset tape (+ pos 5) (.-length tape)))
+
+    (and (map? node) (keyword-identical? :text (:kind node)) (string? (:text node))
+         (== 2 (count node)))
+    (.push tape op-text (:text node))
+
+    (and (map? node) (keyword-identical? :opaque-component (:kind node)) (== 3 (count node))
+         (string? (:name node)) (map? (:props node)) (== 1 (count (:props node)))
+         (vector? (get (:props node) "argv")))
+    (.push tape op-component (:name node) (get (:props node) "argv"))
+
+    :else (.push tape op-other node)))
+
+(defonce ^:private tape-cache (js/WeakMap.))
+
+(defn- baseline-tape [baseline]
+  (or (.get tape-cache baseline)
+      (let [tape #js []]
+        (compile-tape! tape baseline)
+        (.set tape-cache baseline tape)
+        tape)))
+
+;; Epoch-stamped scratch slots detect a visible attribute key seen twice in one
+;; element without allocating a set per element.
+(defonce ^:private attr-stamps #js [(js/Int32Array. 32) 0])
+
+(defn- stamps-for [n]
+  (when (> n (.-length (aget attr-stamps 0)))
+    (aset attr-stamps 0 (js/Int32Array. (* 2 n))))
+  (aset attr-stamps 1 (inc (aget attr-stamps 1)))
+  (aget attr-stamps 0))
+
+(defn- attribute-matches? [baseline-value value]
+  ;; normalize-visible-value is the identity for these.
+  (if (or (string? value) (number? value) (nil? value) (boolean? value) (keyword? value))
+    (= baseline-value value)
+    (= baseline-value (normalize-visible-value value))))
+
+(defn- match-attributes?
+  "Whether the visible attributes of the raw `attributes` (plus the id and
+  class of a Hiccup tag's #js [tag id class] `descriptor`, when the map does
+  not set them) equal the baseline element's at tape position pos."
+  [tape pos attributes descriptor]
+  (let [^js index (aget tape (+ pos 2))
+        ^js values (aget tape (+ pos 3))
+        stamps (stamps-for (.-length values))
+        epoch (aget attr-stamps 1)
+        step (fn [n key value]
+               (let [slot (.get index key)]
+                 (if (and (some? slot)
+                          (not (== epoch (aget stamps slot)))
+                          (attribute-matches? (aget values slot) value))
+                   (do (aset stamps slot epoch) (inc n))
+                   (reduced -1))))
+        n (reduce-visible-attributes step 0 attributes)
+        id (when descriptor (aget descriptor 1))
+        class (when descriptor (aget descriptor 2))
+        n (if (and id (>= n 0) (not (contains? attributes :id)))
+            (unreduced (step n "id" id))
+            n)
+        n (if (and class (>= n 0)
+                   (not (or (contains? attributes :class) (contains? attributes :className))))
+            (unreduced (step n "class" class))
+            n)]
+    (== n (.-length values))))
+
+(declare match-value!)
+
+(defn- match-text! [^js tape ^js cur end text]
+  (let [pos (aget cur 0)]
+    (if (and (< pos end) (== op-text (aget tape pos)) (identical? text (aget tape (inc pos))))
+      (do (aset cur 0 (+ pos 2)) true)
+      false)))
+
+(defn- match-final! [^js tape ^js cur end node]
+  (let [pos (aget cur 0)]
+    (if (and (< pos end) (== op-other (aget tape pos)) (= (aget tape (inc pos)) node))
+      (do (aset cur 0 (+ pos 2)) true)
+      false)))
+
+(defn- match-component!
+  "Match a Hiccup component vector or interop form whose arguments start at
+  index `start` of form. Equivalent to comparing its opaque node with `=`."
+  [^js tape ^js cur end form start name-fn node-fn]
+  (let [pos (aget cur 0)]
+    (if (and (< pos end) (== op-component (aget tape pos)))
+      (let [argv (aget tape (+ pos 2))
+            n (count form)]
+        (if (and (= (aget tape (+ pos 1)) (name-fn form))
+                 (== (count argv) (max 0 (- n start)))
+                 (loop [i start]
+                   (if (< i n)
+                     (if (attribute-matches? (nth argv (- i start)) (nth form i))
+                       (recur (inc i))
+                       false)
+                     true)))
+          (do (aset cur 0 (+ pos 3)) true)
+          false))
+      (match-final! tape cur end (node-fn form)))))
+
+(defn- match-indexed! [tape cur end v start]
+  (let [n (count v)]
+    (loop [i start]
+      (if (< i n)
+        (if (match-value! tape cur end (nth v i)) (recur (inc i)) false)
+        true))))
+
+(defn- match-element! [^js tape ^js cur end react? form]
+  (let [pos (aget cur 0)]
+    (and (< pos end)
+         (== op-element (aget tape pos))
+         (let [props (when react? (gobj/get form "props"))
+               descriptor (when-not react? (hiccup-tag-parts (nth form 0)))
+               second-value (when-not react? (nth form 1 nil))
+               attributes (if react? props (when (map? second-value) second-value))
+               subtree-end (aget tape (+ pos 5))]
+           (and (= (aget tape (+ pos 1)) (if react? (gobj/get form "type") (aget descriptor 0)))
+                (or (match-attributes? tape pos attributes descriptor)
+                    ;; Duplicate keys or a mismatch: compare exactly.
+                    (= (aget tape (+ pos 4))
+                       (visible-attributes
+                         (aget (element-parts (PendingElement. (if react? :react :hiccup) form)) 1))))
+                (do (aset cur 0 (+ pos 6))
+                    (if react?
+                      (match-value! tape cur subtree-end (gobj/get props "children"))
+                      (match-indexed! tape cur subtree-end form (if (map? second-value) 2 1))))
+                (== subtree-end (aget cur 0)))))))
+
+(defn- match-value!
+  "Match the visible nodes of raw value, in order, against the tape from the
+  cursor up to `end`, advancing the cursor. Mirrors `walk-nodes`."
+  [tape cur end value]
+  (cond
+    (nil? value) true
+
+    (react-element? value)
+    (let [type (gobj/get value "type")]
+      (cond
+        (string? type) (match-element! tape cur end true value)
+        (= "symbol" (js* "typeof ~{}" type))
+        (match-value! tape cur end (gobj/get (gobj/get value "props") "children"))
+        :else (match-final! tape cur end (react-component-node value))))
+
+    (vector? value)
+    (let [kind (head-kind (nth value 0 nil))]
+      (cond
+        (== kind head-element) (match-element! tape cur end false value)
+        (== kind head-fragment)
+        (match-indexed! tape cur end value (if (map? (nth value 1 nil)) 2 1))
+        (== kind head-interop)
+        (match-component! tape cur end value 2 interop-component-name interop-component-node)
+        (== kind head-component)
+        (match-component! tape cur end value 1 hiccup-component-name hiccup-component-node)
+        :else (match-indexed! tape cur end value 0)))
+
+    (array? value)
+    (let [n (alength value)]
+      (loop [i 0]
+        (if (< i n)
+          (if (match-value! tape cur end (aget value i)) (recur (inc i)) false)
+          true)))
+
+    (and (sequential? value) (not (string? value)))
+    (loop [s (seq value)]
+      (if s
+        (if (match-value! tape cur end (first s)) (recur (next s)) false)
+        true))
+
+    (or (string? value) (number? value) (keyword? value) (symbol? value))
+    (match-text! tape cur end (str value))
+
+    :else true))
+
+(defn- baseline-matches?
+  "Equivalent to (= baseline (realize-node node)) for a pending element."
+  [baseline ^PendingElement node]
+  (let [tape (baseline-tape baseline)
+        cur #js [0]
+        end (.-length tape)]
+    (and (match-element! tape cur end (keyword-identical? :react (.-source node)) (.-form node))
+         (== end (aget cur 0)))))
+
+(defn output-matches?
+  "Whether render output value, a single host element, normalizes to
+  baseline: (= [baseline] (normalize-nodes value)), without normalizing."
+  [baseline value]
+  (let [nodes (flat-nodes value)]
+    (and (== 1 (count nodes))
+         (pending-element? (first nodes))
+         (baseline-matches? baseline (first nodes)))))
+
 (defn- find-nth-host-child
   "Walk raw children without allocating PendingElements or lazy-seqs for
   skipped siblings. Returns the PendingElement at index (decrementing counter[0]),
@@ -298,34 +603,23 @@
     (nil? value) nil
 
     (vector? value)
-    (let [head (nth value 0 nil)]
+    (let [kind (head-kind (nth value 0 nil))]
       (cond
-        (keyword? head)
-        (cond
-          (= :<> head)
-          (let [n (count value)
-                start (if (and (> n 1) (map? (nth value 1))) 2 1)]
-            (loop [i start]
-              (when (< i n)
-                (or (find-nth-host-child (nth value i) counter)
-                    (recur (inc i))))))
-
-          (or (= :> head) (= :f> head) (= :r> head))
-          nil
-
-          :else
-          (let [rem (aget counter 0)]
-            (if (zero? rem)
-              (PendingElement. :hiccup value)
-              (do (aset counter 0 (dec rem)) nil))))
-
-        (string? head)
+        (== kind head-element)
         (let [rem (aget counter 0)]
           (if (zero? rem)
             (PendingElement. :hiccup value)
             (do (aset counter 0 (dec rem)) nil)))
 
-        (fn? head)
+        (== kind head-fragment)
+        (let [n (count value)
+              start (if (and (> n 1) (map? (nth value 1))) 2 1)]
+          (loop [i start]
+            (when (< i n)
+              (or (find-nth-host-child (nth value i) counter)
+                  (recur (inc i))))))
+
+        (or (== kind head-interop) (== kind head-component))
         nil
 
         :else
@@ -370,7 +664,7 @@
 
 (defn- pending-root-matches? [^PendingElement node {:keys [tag id classes]}]
   (let [form (.-form node)]
-    (if (= :react (.-source node))
+    (if (keyword-identical? :react (.-source node))
       (let [props (gobj/get form "props")
             node-tag (gobj/get form "type")
             node-id (when props (gobj/get props "id"))
@@ -400,14 +694,14 @@
                                                               node-class))
                                                        #"\s+"))))))))))
 
-(defn- selected-branch [render-value route]
+(defn- selected-pending
+  "The selected node of a render output, unrealized (or nil)."
+  [render-value route]
   (let [root
         ;; Fast path: single Hiccup host vector or single React host element.
         (cond
           (and (vector? render-value)
-               (let [head (nth render-value 0 nil)]
-                 (and (or (keyword? head) (string? head))
-                      (not= :<> head) (not= :> head) (not= :f> head) (not= :r> head))))
+               (== head-element (head-kind (nth render-value 0 nil))))
           (let [node (PendingElement. :hiccup render-value)]
             (when (pending-root-matches? node (:root route)) node))
 
@@ -419,10 +713,12 @@
           (let [roots (filterv pending-element? (flat-nodes render-value))
                 matches (filterv #(pending-root-matches? % (:root route)) roots)]
             (when (= 1 (count matches)) (first matches))))]
-    (some-> (reduce (fn [node index]
-                      (when node (nth-pending-child node index)))
-                    root (:indices route))
-            realize-node)))
+    (reduce (fn [node index]
+              (when node (nth-pending-child node index)))
+            root (:indices route))))
+
+(defn- selected-branch [render-value route]
+  (some-> (selected-pending render-value route) realize-node))
 
 (defn- raw-render-fn
   "Call the component's Reagent render function directly, returning its Hiccup
@@ -441,10 +737,12 @@
 
 (defn- oracle-for [render-fn route]
   (let [first-branch (selected-branch (render-fn) route)
-        second-branch (selected-branch (render-fn) route)]
+        ;; Compared like a counterfactual render: streamed against the first.
+        second-node (when first-branch (selected-pending (render-fn) route))]
     (cond
       (nil? first-branch) {:error "The selected DOM branch was not found in the component output."}
-      (not= first-branch second-branch) {:error "The selected component render output is nondeterministic."}
+      (not (and second-node (baseline-matches? first-branch second-node)))
+      {:error "The selected component render output is nondeterministic."}
       :else {:render-fn render-fn :route route :baseline first-branch})))
 
 (defn render-oracle [element leaf-component]
@@ -531,44 +829,88 @@
   "Render the selected component once with its direct subscription values and
   arguments wrapped in read trackers, and return the app-db paths it reads.
   Subscriptions often return whole entities whose fields only the render
-  reads; those fields become counterfactual candidates. Returns [] when the
-  render cannot run on tracked values."
+  reads; those fields become counterfactual candidates.
+
+  Each input has its own read log, so a path is attributed to the
+  subscription (or the arguments) whose value delivered it:
+  {:reactions [paths-of-each-reaction ...] :argv paths}. Every list is empty
+  when the render cannot run on tracked values."
   [{:keys [render-fn route argv-slot] :as oracle} reactions app-db candidate-paths]
   (if (or (:error oracle) (not (fn? render-fn)))
-    []
+    {:reactions (mapv (constantly []) reactions) :argv []}
     (let [index (identity-index app-db candidate-paths)
-          reads (tracker/read-log)
-          snapshots (mapv (fn [reaction] [reaction (.-state ^clj reaction)]) reactions)
+          snapshots (mapv (fn [reaction] [reaction (.-state ^clj reaction) (tracker/read-log)])
+                          reactions)
+          argv-reads (tracker/read-log)
           original-argv (:value argv-slot)]
       (try
-        (doseq [[reaction state] snapshots]
+        (doseq [[reaction state reads] snapshots]
           (set! (.-state ^clj reaction) (track-value reads index state)))
         (when argv-slot
-          (set! (.-argv ^clj (:target argv-slot)) (track-value reads index original-argv)))
-        (selected-branch (render-fn) route)
-        (tracker/recorded-paths reads)
-        (catch :default _ [])
+          (set! (.-argv ^clj (:target argv-slot)) (track-value argv-reads index original-argv)))
+        ;; Walking the output reads every visible value. When it equals the
+        ;; baseline, the streaming matcher has walked all of it without
+        ;; normalizing; otherwise realize the whole branch.
+        (let [node (selected-pending (render-fn) route)
+              baseline (:baseline oracle)]
+          (when (and node (not (and baseline (baseline-matches? baseline node))))
+            (realize-node node)))
+        {:reactions (mapv (fn [[_ _ reads]] (tracker/recorded-paths reads)) snapshots)
+         :argv (tracker/recorded-paths argv-reads)}
+        (catch :default _ {:reactions (mapv (constantly []) reactions) :argv []})
         (finally
           (when argv-slot (set! (.-argv ^clj (:target argv-slot)) original-argv))
-          (doseq [[reaction state] snapshots]
+          (doseq [[reaction state _] snapshots]
             (set! (.-state ^clj reaction) state)))))))
 
-(defn- distinct-values [baseline values]
-  (distinct (remove #(= baseline %) values)))
+(defn- variant-pairs
+  "[slot variant] pairs for the candidate variants of baseline, without
+  variants equal to it or to an earlier one. A slot is the variant's position
+  in its kind's fixed list, so it names the same kind of change (zero, max,
+  empty, ...) for every value of that kind."
+  [baseline values]
+  (loop [i 0
+         values (seq values)
+         seen #{}
+         out []]
+    (if-let [[v & more] values]
+      (if (or (= baseline v) (contains? seen v))
+        (recur (inc i) more seen out)
+        (recur (inc i) more (conj seen v) (conj out [i v])))
+      out)))
 
-(defn- scalar-variants [value]
-  (distinct-values
+(defn- variant-kind [value]
+  (cond
+    (nil? value) :nil
+    (boolean? value) :boolean
+    (number? value) :number
+    (string? value) :string
+    (keyword? value) :keyword
+    (map? value) :map
+    (vector? value) :vector
+    (set? value) :set
+    (sequential? value) :seq
+    :else :other))
+
+(defn- scalar-variant-pairs [value]
+  (variant-pairs
     value
     (cond
       (nil? value) [sentinel false 0 ""]
       (boolean? value) [(not value)]
-      (number? value) [0 1 -1 (inc value) (dec value) (- value)
-                       js/Number.MAX_SAFE_INTEGER js/Number.MIN_SAFE_INTEGER]
+      ;; A confirmed path stops at its first visible change. Extremes come
+      ;; early because they cross every threshold and move a sort key past
+      ;; every other item, in either direction.
+      (number? value) [0 js/Number.MAX_SAFE_INTEGER js/Number.MIN_SAFE_INTEGER
+                       1 -1 (inc value) (dec value) (- value)]
       (string? value) ["" (str value "__re_frame_vertica__")
                        (str "__re_frame_vertica__" value)]
       (keyword? value) [sentinel (keyword (namespace value) (str (name value) "-perturbed"))]
       (symbol? value) ['re-frame.vertica.causal/perturbed]
       :else [sentinel nil])))
+
+(defn- scalar-variants [value]
+  (mapv second (scalar-variant-pairs value)))
 
 (defn- unique-map-key [value]
   (loop [index 0]
@@ -577,8 +919,8 @@
         (recur (inc index))
         candidate))))
 
-(defn- collection-variants [value]
-  (distinct-values
+(defn- collection-variant-pairs [value]
+  (variant-pairs
     value
     (cond
       (map? value) (cond-> [(assoc value (unique-map-key value) sentinel)]
@@ -591,8 +933,18 @@
                             (seq value) (conj (rest value) (reverse value)))
       :else [])))
 
+(defn- value-variant-pairs [value]
+  (if (coll? value) (collection-variant-pairs value) (scalar-variant-pairs value)))
+
+(defn- prefer-slot
+  "Move the pair whose slot is `slot` to the front."
+  [pairs slot]
+  (if-let [preferred (and (some? slot) (first (filter #(= slot (first %)) pairs)))]
+    (into [preferred] (remove #(identical? preferred %)) pairs)
+    pairs))
+
 (defn- value-variants [value]
-  (if (coll? value) (collection-variants value) (scalar-variants value)))
+  (mapv second (value-variant-pairs value)))
 
 (defn- replace-child [parent key replacement]
   (cond
@@ -611,7 +963,11 @@
           value
           (reverse frames)))
 
-(defn- perturbations [app-db path]
+(defn- perturbations
+  "Counterfactual app-dbs for path: {:values dbs} plus, for a leaf value,
+  the :kind of value and the variant :slots parallel to :values. `preferred`
+  maps a kind to the slot to try first."
+  [app-db path preferred]
   (if (empty? path)
     {:values (value-variants app-db)}
     (loop [cursor app-db
@@ -629,13 +985,18 @@
                              (vector? cursor) (and (integer? key) (<= 0 key) (< key (count cursor)))
                              :else false)
                   current (when present? (get cursor key))
-                  variants (seq (if present? (value-variants current) (scalar-variants nil)))]
+                  kind (variant-kind current)
+                  pairs (prefer-slot (if present? (value-variant-pairs current) (scalar-variant-pairs nil))
+                                     (get preferred kind))
+                  variants (seq (map second pairs))]
               (if-not variants
                 {:values [] :reason "No safe counterfactual value exists for this path."}
                 (let [first-leaf (replace-child cursor key (first variants))]
                   (if-not (:ok? first-leaf)
                     {:values [] :reason (:reason first-leaf)}
-                    {:values
+                    {:kind kind
+                     :slots (map first pairs)
+                     :values
                      (cons (rebuild-path (:value first-leaf) frames)
                            (map (fn [variant]
                                   (-> (replace-child cursor key variant)
@@ -681,8 +1042,8 @@
         (with-counterfactual-state
           replayed prop-sources oracle
           (fn []
-            (let [branch (selected-branch ((:render-fn oracle)) (:route oracle))]
-              {:changed? (or (nil? branch) (not= (:baseline oracle) branch))})))))
+            (let [node (selected-pending ((:render-fn oracle)) (:route oracle))]
+              {:changed? (or (nil? node) (not (baseline-matches? (:baseline oracle) node)))})))))
     (catch :default error
       {:error (or (ex-message error) (str error))})))
 
@@ -819,7 +1180,10 @@
      ;;  :current {:path :remaining :successful :failure}
      ;;         or {:batch? true :specs :paths :remaining :successful}
      ;;  :results {path classification}}
-     :progress (atom {:index 0 :pending-batches [] :batch-size 1 :current nil :results {}})}))
+     :progress (atom {:index 0 :pending-batches [] :batch-size 1 :current nil :results {}
+                      :log #js []
+                      ;; {value-kind variant-slot} that last confirmed a path
+                      :preferred {}})}))
 
 (defn classifier-done? [{:keys [paths progress]}]
   (let [{:keys [index pending-batches current]} @progress]
@@ -828,7 +1192,17 @@
 (defn classifier-results [{:keys [progress]}]
   (:results @progress))
 
+(defn classifier-log
+  "Append-only JS array of [path classification] in the order paths finished,
+  so consumers can absorb new results incrementally."
+  [{:keys [progress]}]
+  (:log @progress))
+
+(defn- log-result! [progress path classification]
+  (.push (:log @progress) [path classification]))
+
 (defn- finish-path [progress path classification]
+  (log-result! progress path classification)
   (swap! progress
          (fn [state]
            (let [next-batch (case (:status classification)
@@ -839,6 +1213,7 @@
                  (assoc-in [:results path] classification))))))
 
 (defn- finish-batch-rejected [progress batch-paths]
+  (doseq [p batch-paths] (log-result! progress p {:status :rejected}))
   (swap! progress
          (fn [state]
            (let [results (reduce (fn [r p] (assoc r p {:status :rejected}))
@@ -861,10 +1236,12 @@
                  (update :pending-batches conj right left))))))
 
 (defn- start-single-path! [progress app-db path]
-  (let [{databases :values reason :reason} (perturbations app-db path)]
+  (let [{databases :values :keys [reason kind slots]}
+        (perturbations app-db path (:preferred @progress))]
     (if (empty? databases)
       (finish-path progress path {:status :inconclusive :reason reason})
       (swap! progress assoc :current {:path path :remaining (seq databases)
+                                      :kind kind :slots (seq slots)
                                       :successful 0 :failure nil}))))
 
 (defn- start-batch! [progress app-db specs]
@@ -900,7 +1277,7 @@
 
       ;; Active single-path counterfactual.
       current
-      (let [{:keys [path remaining successful failure]} current]
+      (let [{:keys [path remaining successful failure kind slots]} current]
         ;; Counterfactual databases can be falsey (`false`, `nil`).
         (if (seq remaining)
           (let [result (counterfactual-result
@@ -908,12 +1285,21 @@
                          (first remaining)
                          [path])]
             (cond
-              (:changed? result) (finish-path progress path {:status :confirmed})
+              (:changed? result)
+              (do
+                ;; Neighboring paths tend to change the render the same way
+                ;; (e.g. sort keys before vs after the selected row), so try
+                ;; this kind of variant first for the next value of this kind.
+                (when (and kind slots)
+                  (swap! progress assoc-in [:preferred kind] (first slots)))
+                (finish-path progress path {:status :confirmed}))
               (:error result) (swap! progress assoc :current
                                      (assoc current :remaining (next remaining)
+                                            :slots (next slots)
                                             :failure (or failure (:error result))))
               :else (swap! progress assoc :current
                            (assoc current :remaining (next remaining)
+                                  :slots (next slots)
                                   :successful (inc successful)))))
           (finish-path progress path
                        (cond

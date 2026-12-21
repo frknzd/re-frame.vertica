@@ -102,3 +102,86 @@
   (is (not (layout/app-db-path-matches? [":people" "42"] [":people" "7"])))
   (is (not (layout/app-db-path-matches?
              [":people" ":one/name"] [":people" ":two/name"]))))
+
+
+(defn- reference-component-associations
+  "The previous implementation, kept as an oracle."
+  [nodes edges]
+  (let [by-id (into {} (map (juxt :id identity)) nodes)
+        upstream (atom (zipmap (keys by-id) (repeat [])))
+        direct-inputs (atom {})
+        component-children (atom (zipmap (map :id (filter #(= :component (:kind %)) nodes))
+                                         (repeat [])))]
+    (doseq [edge edges
+            :when (and (contains? by-id (:from edge))
+                       (contains? by-id (:to edge)))]
+      (when (= :data-input (:kind edge))
+        (swap! upstream update (:to edge) conj (:from edge)))
+      (when (and (= :render-input (:kind edge))
+                 (= :component (:kind (get by-id (:to edge)))))
+        (swap! direct-inputs update (:to edge) (fnil conj []) (:from edge)))
+      (when (and (= :render-ownership (:kind edge))
+                 (= :component (:kind (get by-id (:from edge))))
+                 (= :component (:kind (get by-id (:to edge)))))
+        (swap! component-children update (:from edge) conj (:to edge))))
+    (let [leaf-ranks (atom {})]
+      (letfn [(leaf-rank [id visiting]
+                (if-let [rank (get @leaf-ranks id)]
+                  rank
+                  (if (contains? visiting id)
+                    0
+                    (let [children (get @component-children id [])
+                          rank (if (seq children)
+                                 (inc (apply max (map #(leaf-rank % (conj visiting id)) children)))
+                                 0)]
+                      (swap! leaf-ranks assoc id rank)
+                      rank))))]
+        (doseq [id (keys @component-children)] (leaf-rank id #{}))
+        (let [associations
+              (reduce
+                (fn [result component]
+                  (loop [queue (vec (get @direct-inputs (:id component) []))
+                         index 0
+                         visited #{}
+                         result result]
+                    (if (< index (count queue))
+                      (let [id (nth queue index)]
+                        (if (contains? visited id)
+                          (recur queue (inc index) visited result)
+                          (recur (into queue (get @upstream id []))
+                                 (inc index)
+                                 (conj visited id)
+                                 (update result id (fnil conj #{}) (:id component)))))
+                      result)))
+                {}
+                (filter #(= :component (:kind %)) nodes))]
+          (into {}
+                (map (fn [[id component-ids]]
+                       [id (->> component-ids
+                                (keep by-id)
+                                (sort (fn [a b]
+                                        (let [rank-order (compare (get @leaf-ranks (:id a) 0)
+                                                                  (get @leaf-ranks (:id b) 0))]
+                                          (if (zero? rank-order) (layout/compare-nodes a b) rank-order))))
+                                vec)]))
+                associations))))))
+
+
+(deftest component-associations-match-reference-on-random-graphs
+  (doseq [seed (range 200)]
+    (let [state (atom seed)
+          rand! (fn [n] (swap! state #(mod (+ (* % 1103515245) 12345) 2147483648))
+                  (mod (quot @state 65536) n))
+          kinds [:app-db-path :subscription :prop :component :element]
+          nodes (vec (for [i (range (+ 2 (rand! 25)))]
+                       {:id (str "n" i) :kind (nth kinds (rand! 5))
+                        :label (str "L" (rand! 4))}))
+          ids (conj (mapv :id nodes) "missing")
+          edges (vec (repeatedly (rand! 60)
+                                 (fn [] {:from (nth ids (rand! (count ids)))
+                                         :to (nth ids (rand! (count ids)))
+                                         :kind (nth [:data-input :render-input :render-ownership]
+                                                    (rand! 3))})))]
+      (is (= (reference-component-associations nodes edges)
+             (layout/build-component-associations nodes edges))
+          (str "seed " seed)))))

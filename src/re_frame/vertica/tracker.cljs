@@ -1,4 +1,5 @@
-(ns re-frame.vertica.tracker)
+(ns re-frame.vertica.tracker
+  (:require [re-frame.vertica.shared :as shared]))
 
 (declare tracked-node)
 
@@ -93,9 +94,7 @@
 (defn recorded-paths [^TrieNode root]
   (let [out #js []]
     (collect-paths! root [] out)
-    (->> (array-seq out)
-         (sort-by pr-str)
-         vec)))
+    (shared/sort-by-key pr-str (array-seq out))))
 
 (defn- unsupported! [op ^TrieNode node]
   (throw (ex-info (str "unsupported replay operation: " (name op))

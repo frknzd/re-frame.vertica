@@ -202,6 +202,43 @@
   (rf/clear-sub ::selected-causal)
   (rf/clear-sub ::sibling-causal))
 
+(deftest render-reads-of-entities-a-subscription-only-sorted-are-candidates
+  ;; The subscription reads only :rank; the selected row also shows :title
+  ;; and the owner's :name, which only the render reads.
+  (gobj/set js/globalThis "React" #js {:version "18.3.1"})
+  (reset! db/app-db {:todos (mapv (fn [i] {:id i :title (str "T" i) :rank (- 6 i)
+                                           :owner {:name (str "u" i)}})
+                                  (range 6))})
+  (rf/reg-sub ::sorted-todos (fn [db _] (vec (sort-by :rank (:todos db)))))
+  (let [sub (rf/subscribe [::sorted-todos])
+        render-reaction (capturing-reaction
+                          #(let [items @sub]
+                             [:ul#list
+                              (for [{:keys [id title owner]} items]
+                                ^{:key id} [:li [:span title] [:em (:name owner)]])]))
+        component #js {:tag 1 :stateNode #js {:cljsRatom render-reaction}
+                       :type (fn TodoList []) :memoizedProps nil :return nil}
+        root-fiber #js {:tag 5 :return component}
+        row-fiber #js {:tag 5 :return root-fiber}
+        rows (into-array (map (fn [_] #js {:tagName "LI" :id "" :className ""}) (range 6)))
+        ;; Sorted position 2 holds todo 3.
+        selected (aget rows 2)
+        root #js {:tagName "UL" :id "list" :className "" :children rows}]
+    (doseq [row rows] (gobj/set row "parentElement" root))
+    (gobj/set root "parentElement" nil)
+    (gobj/set root "__reactFiber$sorted-root" root-fiber)
+    (gobj/set selected "__reactFiber$sorted-row" row-fiber)
+    (let [paths (into {} (map (juxt :path :evidence))
+                      (nodes-of-kind (graph/snapshot selected) :app-db-path))]
+      (is (= :confirmed (get paths [:todos 3 :title])))
+      (is (= :confirmed (get paths [:todos 3 :owner :name])))
+      (is (= :confirmed (get paths [:todos 3 :rank])))
+      ;; Other rows' text is read while rendering but not shown in the row.
+      (is (not (contains? paths [:todos 0 :title])))
+      (is (not (contains? paths [:todos 4 :title]))))
+    (ratom/dispose! render-reaction))
+  (rf/clear-sub ::sorted-todos))
+
 (deftest callback-closures-are-ignored-but-visible-styles-are-causal
   (gobj/set js/globalThis "React" #js {:version "18.3.1"})
   (reset! db/app-db {:callback-value 1 :color "red"})
@@ -277,6 +314,62 @@
     (doseq [reaction [render-reaction confirmed-sub fragile-sub]] (ratom/dispose! reaction)))
   (rf/clear-sub ::shared-confirmed)
   (rf/clear-sub ::shared-fragile))
+
+(deftest incremental-assembly-equals-one-shot-assembly
+  ;; Snapshots absorb classifications as they finish. After every step, the
+  ;; result must equal assembling the same progress from scratch, including
+  ;; a path that one input confirms and another finds inconclusive.
+  (gobj/set js/globalThis "React" #js {:version "18.3.1"})
+  (reset! db/app-db {:shared "stable"
+                     :todos (mapv (fn [i] {:id i :title (str "T" i) :rank (- 6 i)}) (range 6))})
+  (rf/reg-sub ::inc-shared (fn [db _] (:shared db)))
+  (rf/reg-sub ::inc-fragile
+    (fn [db _]
+      (let [value (:shared db)]
+        (when-not (= "stable" value) (throw (js/Error. "fragile replay")))
+        value)))
+  (rf/reg-sub ::inc-sorted (fn [db _] (vec (sort-by :rank (:todos db)))))
+  (let [subs [(rf/subscribe [::inc-shared]) (rf/subscribe [::inc-fragile])
+              (rf/subscribe [::inc-sorted])]
+        [shared fragile sorted] subs
+        render-reaction
+        (capturing-reaction
+          #(let [s @shared f @fragile items @sorted]
+             [:article#selected.card s f
+              (for [{:keys [id title]} items] ^{:key id} [:span title])]))
+        element (mock-element render-reaction)
+        ctx (graph/prepare element)
+        fresh (fn [] (graph/assemble (assoc ctx :assembly (atom nil))))
+        same? (fn [] (= (dissoc (graph/assemble ctx) :revision)
+                        (dissoc (fresh) :revision)))]
+    (is (same?))
+    (loop [steps 0 all-same? true]
+      (let [more? (graph/step! ctx)
+            all-same? (and all-same? (same?))]
+        (if more?
+          (recur (inc steps) all-same?)
+          (do (is all-same?)
+              (is (pos? steps))))))
+    (is (some #(= :confirmed (:evidence %)) (nodes-of-kind (graph/assemble ctx) :app-db-path)))
+    (doseq [reaction (cons render-reaction subs)] (ratom/dispose! reaction)))
+  (rf/clear-sub ::inc-shared)
+  (rf/clear-sub ::inc-fragile)
+  (rf/clear-sub ::inc-sorted))
+
+(deftest nondeterministic-renders-are-reported
+  (gobj/set js/globalThis "React" #js {:version "18.3.1"})
+  (reset! db/app-db {:name "Ada"})
+  (rf/reg-sub ::nondeterministic-name (fn [db _] (:name db)))
+  (let [renders (atom 0)
+        sub (rf/subscribe [::nondeterministic-name])
+        render-reaction (capturing-reaction
+                          #(let [name @sub]
+                             [:article#selected.card name [:span (swap! renders inc)]]))
+        paths (nodes-of-kind (graph/snapshot (mock-element render-reaction)) :app-db-path)]
+    (is (= [:inconclusive] (map :evidence paths)))
+    (is (re-find #"nondeterministic" (str (:reason (first paths)))))
+    (ratom/dispose! render-reaction))
+  (rf/clear-sub ::nondeterministic-name))
 
 (deftest deeply-nested-causal-paths-have-no-depth-limit
   (gobj/set js/globalThis "React" #js {:version "18.3.1"})

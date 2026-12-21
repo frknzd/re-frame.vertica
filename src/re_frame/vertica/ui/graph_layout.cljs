@@ -112,24 +112,31 @@
        (sort-by key)
        (mapv (fn [[level level-nodes]] {:level level :nodes level-nodes}))))
 
-(defn build-component-associations [nodes edges]
+(defn build-component-associations
+  "node id -> the components (innermost first) whose rendering it feeds, for
+  every node upstream of a component's direct render inputs."
+  [nodes edges]
   (let [by-id (into {} (map (juxt :id identity)) nodes)
-        upstream (atom (zipmap (keys by-id) (repeat [])))
-        direct-inputs (atom {})
-        component-children (atom (zipmap (map :id (filter #(= :component (:kind %)) nodes))
-                                         (repeat [])))]
+        components (filterv #(= :component (:kind %)) nodes)
+        ;; JS maps of arrays: built in one pass, no atom swaps per edge.
+        upstream (js/Map.)
+        direct-inputs (js/Map.)
+        push! (fn [^js m k v]
+                (if-let [items (.get m k)]
+                  (.push items v)
+                  (.set m k #js [v])))
+        component-children (atom (zipmap (map :id components) (repeat [])))]
     (doseq [edge edges
             :when (and (contains? by-id (:from edge))
                        (contains? by-id (:to edge)))]
-      (when (= :data-input (:kind edge))
-        (swap! upstream update (:to edge) conj (:from edge)))
-      (when (and (= :render-input (:kind edge))
-                 (= :component (:kind (get by-id (:to edge)))))
-        (swap! direct-inputs update (:to edge) (fnil conj []) (:from edge)))
-      (when (and (= :render-ownership (:kind edge))
-                 (= :component (:kind (get by-id (:from edge))))
-                 (= :component (:kind (get by-id (:to edge)))))
-        (swap! component-children update (:from edge) conj (:to edge))))
+      (case (:kind edge)
+        :data-input (push! upstream (:to edge) (:from edge))
+        :render-input (when (= :component (:kind (get by-id (:to edge))))
+                        (push! direct-inputs (:to edge) (:from edge)))
+        :render-ownership (when (and (= :component (:kind (get by-id (:from edge))))
+                                     (= :component (:kind (get by-id (:to edge)))))
+                            (swap! component-children update (:from edge) conj (:to edge)))
+        nil))
     (let [leaf-ranks (atom {})]
       (letfn [(leaf-rank [id visiting]
                 (if-let [rank (get @leaf-ranks id)]
@@ -143,34 +150,41 @@
                       (swap! leaf-ranks assoc id rank)
                       rank))))]
         (doseq [id (keys @component-children)] (leaf-rank id #{}))
-        (let [associations
-              (reduce
-                (fn [result component]
-                  (loop [queue (vec (get @direct-inputs (:id component) []))
-                         index 0
-                         visited #{}
-                         result result]
-                    (if (< index (count queue))
-                      (let [id (nth queue index)]
-                        (if (contains? visited id)
-                          (recur queue (inc index) visited result)
-                          (recur (into queue (get @upstream id []))
-                                 (inc index)
-                                 (conj visited id)
-                                 (update result id (fnil conj #{}) (:id component)))))
-                      result)))
-                {}
-                (filter #(= :component (:kind %)) nodes))]
-          (into {}
-                (map (fn [[id component-ids]]
-                       [id (->> component-ids
-                                (keep by-id)
-                                (sort (fn [a b]
-                                        (let [rank-order (compare (get @leaf-ranks (:id a) 0)
-                                                                  (get @leaf-ranks (:id b) 0))]
-                                          (if (zero? rank-order) (compare-nodes a b) rank-order))))
-                                vec)]))
-                associations))))))
+        (let [;; id -> array of the component ids it feeds
+              fed (js/Map.)]
+          (doseq [component components
+                  :let [component-id (:id component)
+                        queue (.slice (or (.get direct-inputs component-id) #js []))
+                        visited (js/Set.)]]
+            (loop [index 0]
+              (when (< index (.-length queue))
+                (let [id (aget queue index)]
+                  (when-not (.has visited id)
+                    (.add visited id)
+                    (push! fed id component-id)
+                    (when-let [inputs (.get upstream id)]
+                      (.forEach inputs #(.push queue %))))
+                  (recur (inc index))))))
+          ;; Most nodes feed the same components; sort each distinct set once
+          ;; and share the resulting vector.
+          (let [sorted-by-set (js/Map.)
+                rank-order (fn [a b]
+                             (let [order (compare (get @leaf-ranks (:id a) 0)
+                                                  (get @leaf-ranks (:id b) 0))]
+                               (if (zero? order) (compare-nodes a b) order)))
+                result (volatile! (transient {}))]
+            (.forEach fed
+                      (fn [component-ids id]
+                        (let [set-key (.join (.sort (.slice component-ids)) "\u0000")
+                              sorted (or (.get sorted-by-set set-key)
+                                         (let [sorted (->> component-ids
+                                                           (keep by-id)
+                                                           (sort rank-order)
+                                                           vec)]
+                                           (.set sorted-by-set set-key sorted)
+                                           sorted))]
+                          (vswap! result assoc! id sorted))))
+            (persistent! @result)))))))
 
 (defn leaf-most-components [components edges]
   (let [by-id (into {} (map (juxt :id identity)) components)

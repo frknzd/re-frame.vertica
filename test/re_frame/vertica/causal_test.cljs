@@ -98,6 +98,35 @@
     ;; Only the baseline normalization above renders; no counterfactual does.
     (is (= 1 @renders))))
 
+(defn- root-status [render-fn]
+  (let [current (atom 1)
+        render #(render-fn @current)]
+    (get-in (classify {:render-fn render
+                       :route {:root {:tag "ul" :id "list" :classes ""} :indices []}
+                       :replay (fn [db]
+                                 (reset! current (:value db))
+                                 {:value (:value db) :values {[::value] (:value db)}
+                                  :complete? true})})
+            [[:value] :status])))
+
+(deftest root-selection-compares-whole-branch
+  ;; Selecting a component root compares the full counterfactual output with
+  ;; the realized baseline; it must match realizing and comparing it.
+  (let [rows (fn [f] (for [i (range 50)] ^{:key i} [:li {:data-i i} (f i)]))]
+    (is (= :rejected (root-status (fn [v] [:ul#list {:on-click #(identity v)}
+                                            (rows str)]))))
+    (is (= :confirmed (root-status (fn [v] [:ul#list (rows #(if (= 40 %) v %))]))))
+    (is (= :confirmed (root-status (fn [v] [:ul#list {:data-v v} (rows str)]))))
+    (is (= :confirmed (root-status (fn [v] [:ul#list (rows str) (when (> v 5) [:li "extra"])]))))
+    (is (= :confirmed (root-status (fn [v] [:ul#list [:li {:style {:width v}}]]))))
+    ;; Duplicate visible keys collapse; the later entry wins.
+    (is (= :rejected (root-status (fn [v] [:ul#list [:li (array-map :class (str v) "class" "x")]]))))
+    (is (= :confirmed (root-status (fn [v] [:ul#list [:li (array-map "class" "x" :class (str v))]]))))
+    ;; A duplicated key must not stand in for a missing one.
+    (is (= :confirmed (root-status (fn [v] [:ul#list [:li (if (= 1 v)
+                                                             {:class "x" :id "y"}
+                                                             (array-map :class "x" "class" "x"))]]))))))
+
 (defn- child-view [id] [:span id])
 
 (deftest nested-component-arguments-are-visible
@@ -200,3 +229,78 @@
     (is (= :rejected (get-in result [[:c] :status])))
     (is (= :inconclusive (get-in result [[:d] :status])))
     (is (= :confirmed (get-in result [[:e] :status])))))
+
+;; Generative check: the streaming tape matcher must agree with normalizing the
+;; output and comparing it with `=`, on near-identical random render trees.
+(defn- rng [seed] (atom seed))
+
+(defn- rand-int! [state n]
+  (swap! state #(mod (+ (* % 1103515245) 12345) 2147483648))
+  (mod (quot @state 65536) n))
+
+(defn- pick! [state xs] (nth xs (rand-int! state (count xs))))
+
+(defn- gen-child-view [_] [:span])
+(defn- gen-other-view [_] [:em])
+
+(defn- gen-node!
+  "Random render node. When the node counter reaches `mutate-at`, that node
+  is replaced by a different random scalar or element."
+  [state counter mutate-at depth]
+  (let [k (swap! counter inc)]
+    ;; Negative mutate-at skews the random stream instead: later nodes differ
+    ;; subtly (arguments, attribute values, child counts).
+    (when (and mutate-at (= k (- mutate-at))) (rand-int! state 2))
+    (if (= k mutate-at)
+      (pick! (rng (+ 7 k)) ["mutated" 42 nil [:b "x"] [:div {:class "changed"}]])
+      (let [attr! (fn [] (into (array-map)
+                               (repeatedly (rand-int! state 4)
+                                           (fn [] [(pick! state [:id :class "class" :className :data-x
+                                                                 :style :on-click "key" :title :ns/title])
+                                                   (pick! state [1 "a" nil true {:w 1} identity [1 2] #{:a}
+                                                                 (str "v" (rand-int! state 3))])]))))
+            children! (fn [] (doall (repeatedly (rand-int! state (if (< depth 3) 4 1))
+                                                #(gen-node! state counter mutate-at (inc depth)))))]
+        (case (rand-int! state (if (< depth 3) 11 4))
+          0 (str "t" (rand-int! state 3))
+          1 (rand-int! state 3)
+          2 nil
+          3 (pick! state [:kw 'sym ""])
+          4 (into [(pick! state [:div :span :li "p" :td.name :div#x.a.b])] (cons (attr!) (children!)))
+          5 (into [(pick! state [:ul :section])] (children!))
+          6 (into [:<>] (children!))
+          7 (map identity (children!))
+          8 (apply react/createElement (pick! state ["div" "span"])
+                   (clj->js (dissoc (attr!) :style :class "class" :ns/title))
+                   (children!))
+          9 (let [view (pick! state [gen-child-view gen-other-view])]
+              (pick! state [[view (rand-int! state 2)]
+                            [view {:a (rand-int! state 2)} identity]
+                            [:> view {:size (rand-int! state 2)}]
+                            [:f> view]]))
+          10 (to-array (children!)))))))
+
+(deftest tape-matcher-agrees-with-normalized-equality
+  (doseq [seed (range 400)]
+    (let [gen (fn [mutate-at]
+                (let [state (rng seed)
+                      counter (atom 0)]
+                  [:section#root {:data-seed seed}
+                   (doall (repeatedly 3 #(gen-node! state counter mutate-at 0)))]))
+          baseline (first (causal/normalize-nodes (gen nil)))]
+      (doseq [mutate-at [nil 1 2 3 5 8 13 -1 -2 -4 -7 -11]]
+        (let [output (gen mutate-at)
+              expected (= [baseline] (causal/normalize-nodes output))]
+          (is (= expected (causal/output-matches? baseline output))
+              (str "seed " seed " mutate-at " mutate-at)))))))
+
+(deftest tape-matcher-compares-child-component-names-and-arguments
+  (let [same? (fn [a b] (causal/output-matches? (first (causal/normalize-nodes a)) b))]
+    (is (same? [:ul [gen-child-view 1]] [:ul [gen-child-view 1]]))
+    (is (not (same? [:ul [gen-child-view 1]] [:ul [gen-other-view 1]])))
+    (is (not (same? [:ul [gen-child-view 1]] [:ul [gen-child-view 2]])))
+    (is (not (same? [:ul [gen-child-view 1]] [:ul [gen-child-view 1 2]])))
+    (is (same? [:ul [gen-child-view {:on-click identity}]] [:ul [gen-child-view {:on-click inc}]]))
+    (is (same? [:ul [:> gen-child-view {:size 1}]] [:ul [:> gen-child-view {:size 1}]]))
+    (is (not (same? [:ul [:> gen-child-view {:size 1}]] [:ul [:> gen-other-view {:size 1}]])))
+    (is (not (same? [:ul [:> gen-child-view {:size 1}]] [:ul [:> gen-child-view {:size 2}]])))))

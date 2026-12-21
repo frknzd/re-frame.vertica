@@ -26,12 +26,11 @@
     (disj members member)
     (conj members member)))
 
-(defn- call-bridge [method & arguments]
+(defn- call-encoded-bridge [method arguments]
   (bridge/decode
     (case method
       :capabilities (bridge/capabilities)
       :status (bridge/status)
-      :snapshot (bridge/snapshot (boolean (first arguments)))
       :stop-analysis (bridge/stop-analysis)
       :navigate-element (bridge/navigate-element (name (first arguments)))
       :start-picker (bridge/start-picker)
@@ -40,6 +39,11 @@
       :expand-node (bridge/expand-node (first arguments))
       :expand-app-db-path (apply bridge/expand-app-db-path arguments)
       (throw (js/Error. (str "Unknown panel bridge method: " (name method)))))))
+
+(defn- call-bridge [method & arguments]
+  (if (= :snapshot method)
+    (bridge/snapshot-data (boolean (first arguments)))
+    (call-encoded-bridge method arguments)))
 
 (defn- assoc-changed!
   "Polling refreshes the same values every few hundred milliseconds. Swapping

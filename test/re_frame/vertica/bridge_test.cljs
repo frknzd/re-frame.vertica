@@ -27,6 +27,10 @@
   (let [snapshot (decode (bridge/snapshot))]
     (is (= #{:element} (set (map :kind (:nodes snapshot)))))))
 
+(deftest in-page-snapshot-equals-the-transit-round-trip
+  ;; The panel skips the round-trip; it must not change what the panel sees.
+  (is (= (decode (bridge/snapshot)) (bridge/snapshot-data))))
+
 (deftest navigates-relative-dom-elements
   (let [parent #js {:id "parent"}
         previous #js {:id "previous"}
